@@ -4606,19 +4606,36 @@ CLASS lcl_kit IMPLEMENTATION.
       INSERT VALUE #( obj_name = ls_tadir-obj_name obj_type = ls_tadir-object ) INTO TABLE lt_keys.
     ENDLOOP.
     DATA(lv_error) = ``.
+    DATA(lv_variant_error) = ``.
     DATA(lv_objects) = 0.
     TRY.
         " released ATC API: works with check variants of SCI and of type CHKV (newer releases); the
         " object set contains the checkable objects of the list only, the variant is the system default
         DATA(lo_api) = cl_satc_api=>create_api_factory( ).
-        DATA(lo_set) = lo_api->create_object_set_for_list( lt_keys ).
-        lv_objects = lines( lo_set->get_object_keys( ) ).
-        DATA(lo_config) = lo_api->create_run_configuration( lo_set ).
-        lo_config->set_description( CONV #( |ABAP Installation Kit: { is_repo-name }| ) ).
-        lt_findings = lo_api->create_run( lo_config )->run( )->get_findings( ).
+        " the API ends with a short dump (no exception) when the system default variant is missing or
+        " broken: check it first and leave ATC out with a hint - a system setting, not the installation
+        CAST if_satc_ac_config_ci( NEW cl_satc_ac_config_ci( ) )->get_ci_check_variant( IMPORTING e_name = DATA(lv_variant) ).
+        TRY.
+            lo_api->get_check_variant_by_name( lv_variant ).
+          CATCH cx_satc_api INTO DATA(lx_variant).
+            lv_variant_error = |System default check variant { lv_variant } not usable ({ exception_text( lx_variant ) }) | &&
+                               `- ATC left out; set a valid default variant in transaction ATC (Setup)`.
+        ENDTRY.
+        IF lv_variant_error IS INITIAL.
+          DATA(lo_set) = lo_api->create_object_set_for_list( lt_keys ).
+          lv_objects = lines( lo_set->get_object_keys( ) ).
+          DATA(lo_config) = lo_api->create_run_configuration( lo_set ).
+          lo_config->set_description( CONV #( |ABAP Installation Kit: { is_repo-name }| ) ).
+          lt_findings = lo_api->create_run( lo_config )->run( )->get_findings( ).
+        ENDIF.
       CATCH cx_root INTO DATA(lx_atc).
         lv_error = exception_text( lx_atc ).
     ENDTRY.
+    IF lv_variant_error IS NOT INITIAL.
+      add( i_kind = c_install i_category = 'VERIFY_ATC' i_object = 'DEVC' i_name = CONV #( is_repo-package )
+           i_warn = abap_true i_info = |{ is_repo-name }: { lv_variant_error }| ).
+      RETURN.
+    ENDIF.
     DATA(lv_p1) = 0.
     DATA(lv_p1_std) = 0.
     DATA(lv_p2) = 0.
