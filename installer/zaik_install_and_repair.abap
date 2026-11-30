@@ -5603,7 +5603,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     " fewer objects left = progress: the next round goes on (an object may only go once another
     " one is gone, e.g. an authorization field after its authorization object); none = error
-    r = COND #( WHEN lv_left >= lv_before
+    r = COND #( WHEN lv_left >= lv_before AND lv_left > 0
                 THEN |ERROR: { lv_left } of { lv_before } object(s) left| &&
                      COND string( WHEN lv_error IS NOT INITIAL THEN |, { lv_error }| ) &&
                      COND string( WHEN lv_rest IS NOT INITIAL THEN |; { lv_rest }| )
