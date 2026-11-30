@@ -136,6 +136,13 @@
 *&                empty package stays; the folder is excluded (REPO_RELEASE)
 *& Prio 3 - objects: all checks below.
 *&
+*& Check after a real installation (P_VERIFY, changes nothing), per
+*& repository:
+*&  VERIFY_UNIT   ABAP Unit tests (risk level harmless); failures = error
+*&  VERIFY_ATC    ATC with the system default check variant; priority 1
+*&                findings = warning (e.g. Standard ABAP objects checked
+*&                with an ABAP Cloud variant report by design)
+*&
 *& Single source: no text pool and no DDIC objects needed - copy the
 *& source into any system (like abapGit standalone) and run it. The
 *& abapGit API is called from a subroutine pool generated at runtime and
@@ -359,6 +366,10 @@ SELECTION-SCREEN BEGIN OF BLOCK b6 WITH FRAME TITLE t_b06.
   SELECTION-SCREEN BEGIN OF LINE.
     PARAMETERS p_wl AS CHECKBOX DEFAULT abap_false MODIF ID adv.   " TO_WORKLIST
     SELECTION-SCREEN COMMENT 3(60) t_wl FOR FIELD p_wl MODIF ID adv.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_verify AS CHECKBOX DEFAULT abap_true MODIF ID adv.   " VERIFY_UNIT, VERIFY_ATC
+    SELECTION-SCREEN COMMENT 3(60) t_verify FOR FIELD p_verify MODIF ID adv.
   SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b6.
 
@@ -592,6 +603,68 @@ CLASS lcl_descriptor IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
+ENDCLASS.
+
+
+" ABAP Unit results of one run (VERIFY_UNIT): number of test methods and failures, first texts
+CLASS lcl_aunit_listener DEFINITION FINAL.
+  PUBLIC SECTION.
+    INTERFACES if_aunit_listener.
+    DATA mv_methods  TYPE i READ-ONLY.
+    DATA mv_failures TYPE i READ-ONLY.
+    " severity low: skipped (prerequisite missing, e.g. a feature of a newer release) or tolerable
+    DATA mv_skipped  TYPE i READ-ONLY.
+    DATA mt_texts    TYPE string_table READ-ONLY.
+  PRIVATE SECTION.
+    DATA mv_class  TYPE string.
+    DATA mv_method TYPE string.
+    METHODS add_failure IMPORTING i_failure TYPE REF TO if_aunit_info_failure.
+ENDCLASS.
+
+
+CLASS lcl_aunit_listener IMPLEMENTATION.
+  METHOD if_aunit_listener~task_start.
+  ENDMETHOD.
+  METHOD if_aunit_listener~task_end.
+  ENDMETHOD.
+  METHOD if_aunit_listener~class_start.
+    mv_class = info->name.
+  ENDMETHOD.
+  METHOD if_aunit_listener~class_end.
+  ENDMETHOD.
+  METHOD if_aunit_listener~method_start.
+    mv_method = info->name.
+    mv_methods += 1.
+  ENDMETHOD.
+  METHOD if_aunit_listener~method_end.
+  ENDMETHOD.
+  METHOD if_aunit_listener~assert_failure.
+    add_failure( failure ).
+  ENDMETHOD.
+  METHOD if_aunit_listener~warning.
+  ENDMETHOD.
+  METHOD if_aunit_listener~cx_failure.
+    add_failure( failure ).
+  ENDMETHOD.
+  METHOD if_aunit_listener~rt_failure.
+    add_failure( failure ).
+  ENDMETHOD.
+  METHOD if_aunit_listener~program_start.
+  ENDMETHOD.
+  METHOD if_aunit_listener~program_end.
+  ENDMETHOD.
+  METHOD if_aunit_listener~execution_event.
+  ENDMETHOD.
+  METHOD add_failure.
+    IF i_failure->get_level( ) = '0'.    " IF_ABAP_UNIT_CONSTANT=>SEVERITY-LOW
+      mv_skipped += 1.
+      RETURN.
+    ENDIF.
+    mv_failures += 1.
+    CHECK lines( mt_texts ) < 3.
+    DATA(ls_header) = i_failure->get_header_description( ).
+    APPEND |{ mv_class }->{ mv_method }: { concat_lines_of( table = ls_header-params sep = ` ` ) }| TO mt_texts.
+  ENDMETHOD.
 ENDCLASS.
 
 
@@ -974,6 +1047,10 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS add_summary.
     " installation via the abapGit API
     METHODS repo_catalog RETURNING VALUE(rt) TYPE tt_repo.
+    " check after a real installation (P_VERIFY): unit tests and ATC per repository
+    METHODS verify.
+    METHODS verify_unit IMPORTING is_repo TYPE ty_repo.
+    METHODS verify_atc IMPORTING is_repo TYPE ty_repo.
     METHODS repo_selected RETURNING VALUE(r) TYPE abap_bool.
     METHODS abapgit_installed RETURNING VALUE(r) TYPE abap_bool.
     METHODS git_credentials EXPORTING e_user TYPE string e_token TYPE string.
@@ -1064,6 +1141,7 @@ CLASS lcl_kit IMPLEMENTATION.
     t_target = 'Move objects w/o package to'.
     t_langv  = 'Set language version ''-'' to'.
     t_wl     = 'Tool: put CDS/RAP objects into the worklist'.
+    t_verify = 'Run unit tests and ATC after the installation'.
   ENDMETHOD.
 
 
@@ -1281,6 +1359,13 @@ CLASS lcl_kit IMPLEMENTATION.
                   `mass activation activates them (e.g. views with errors that are not inactive).`.
         lv_reversible = `Remove them from the worklist.`.
         lv_transport = `Local only; the activation is recorded in a request.`.
+      WHEN 'P_VERIFY'.
+        lv_what = `After a real installation: ABAP Unit tests (risk level harmless) and ATC with the system ` &&
+                  `default check variant for every installed repository (VERIFY_UNIT, VERIFY_ATC). Failed tests ` &&
+                  `are errors, priority 1 findings warnings. Takes a few minutes per repository.`.
+        lv_critical = `No - it only reads and checks; the ATC result is also kept in the ATC result list.`.
+        lv_reversible = `Nothing to reverse.`.
+        lv_transport = `Nothing is recorded.`.
       WHEN OTHERS.
         RETURN.
     ENDCASE.
@@ -1418,6 +1503,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
+    verify( ).
     add_summary( ).
     save( ).
     IF p_nodisp = abap_false.
@@ -2085,6 +2171,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `profile (PFCG), and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
                                  `in P_TRKORR; otherwise they keep its authorization objects alive). Runs before the purge ` &&
                                  `because the deployment descriptors go with it. Reversible: new installation.`
+      WHEN 'VERIFY_UNIT'    THEN `Check after a real installation (P_VERIFY): ABAP Unit tests of the repository with ` &&
+                                 `risk level harmless (SAP API CL_AUCV_TASK). A failed test is an error. Changes nothing; ` &&
+                                 `details in ADT or SE80 (run the unit tests of the package).`
+      WHEN 'VERIFY_ATC'     THEN `Check after a real installation (P_VERIFY): ATC with the system default check variant ` &&
+                                 `(SAP API CL_SATC_API_FACTORY) for all objects of the repository. Priority 1 findings are ` &&
+                                 `a warning: Standard ABAP objects checked with an ABAP Cloud variant report by design. ` &&
+                                 `Changes nothing; details in the ATC result list (ADT: ATC Problems, transaction ATC).`
       WHEN 'UNINST_AUTH_KEPT' THEN `Hint only (uninstall): these authorization objects of the repository stay because a ` &&
                                  `role or SU24 values outside the repositories use them - deleting them would break those ` &&
                                  `roles. They go with the next uninstall once the roles no longer use them (PFCG; the ` &&
@@ -4246,6 +4339,135 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD verify.
+    " only after a real installation: a test run changes nothing that would need a check
+    CHECK p_inst = abap_true AND p_test = abap_false AND p_verify = abap_true.
+    LOOP AT repo_catalog( ) INTO DATA(ls_repo).
+      CHECK package_exists( ls_repo-package ) = abap_true.
+      verify_unit( ls_repo ).
+      verify_atc( ls_repo ).
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD verify_unit.
+    DATA lr_tree TYPE RANGE OF devclass.
+    DATA lt_keys TYPE cl_aucv_task=>ty_object_directory_elements.
+    lr_tree = VALUE #( FOR lv_pkg IN subtree( is_repo-package ) ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
+    SELECT object, obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object IN ('CLAS', 'PROG', 'FUGR') AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_tadir).
+    LOOP AT lt_tadir INTO DATA(ls_tadir).
+      INSERT VALUE #( object = ls_tadir-object obj_name = ls_tadir-obj_name ) INTO TABLE lt_keys.
+    ENDLOOP.
+    DATA(lo_listener) = NEW lcl_aunit_listener( ).
+    DATA(lv_classes) = 0.
+    DATA(lv_error) = ``.
+    TRY.
+        " harmless only: the kit may run in the main development system of a customer
+        DATA(lo_task) = cl_aucv_task=>create( i_listener              = lo_listener
+                                             i_max_risk_level        = if_aunit_task=>c_risk_level-harmless
+                                             i_max_duration_category = if_aunit_task=>c_duration_category-long ).
+        lv_classes = lo_task->add_associated_unit_tests( lt_keys ).
+        IF lv_classes > 0.
+          lo_task->run( if_aunit_task=>c_run_mode-catch_short_dump ).
+        ENDIF.
+      CATCH cx_root INTO DATA(lx_unit).
+        lv_error = exception_text( lx_unit ).
+    ENDTRY.
+    DATA(lv_failed) = xsdbool( lv_error IS NOT INITIAL OR lo_listener->mv_failures > 0 ).
+    add( i_kind = c_install i_category = 'VERIFY_UNIT' i_object = 'DEVC' i_name = CONV #( is_repo-package )
+         i_ok   = xsdbool( lv_failed = abap_false AND lo_listener->mv_methods > 0 )
+         i_info = COND #( WHEN lv_error IS NOT INITIAL
+                            THEN |{ is_repo-name }: unit tests could not run|
+                          WHEN lo_listener->mv_methods = 0
+                            THEN |{ is_repo-name }: no unit tests with risk level harmless|
+                          WHEN lo_listener->mv_failures = 0
+                            THEN |{ is_repo-name }: { lo_listener->mv_methods } unit test(s) passed | &&
+                                 |({ lv_classes } test class(es))| &&
+                                 COND string( WHEN lo_listener->mv_skipped > 0
+                                              THEN |, { lo_listener->mv_skipped } skipped or tolerable| )
+                          ELSE |{ is_repo-name }: { lo_listener->mv_failures } failure(s) in | &&
+                               |{ lo_listener->mv_methods } unit test(s)| ) ).
+    IF lv_failed = abap_true.
+      ASSIGN mt_issues[ lines( mt_issues ) ] TO FIELD-SYMBOL(<ls_unit>).
+      <ls_unit>-result = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
+                                 ELSE |ERROR: { concat_lines_of( table = lo_listener->mt_texts sep = ` / ` ) }| ).
+      <ls_unit>-status = c_open.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD verify_atc.
+    DATA lr_tree TYPE RANGE OF devclass.
+    DATA lt_keys TYPE if_satc_object_set=>ty_object_keys.
+    DATA lt_findings TYPE scit_rest.
+    lr_tree = VALUE #( FOR lv_pkg IN subtree( is_repo-package ) ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
+    SELECT object, obj_name, devclass FROM tadir
+      WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_tadir).
+    LOOP AT lt_tadir INTO DATA(ls_tadir).
+      INSERT VALUE #( obj_name = ls_tadir-obj_name obj_type = ls_tadir-object ) INTO TABLE lt_keys.
+    ENDLOOP.
+    DATA(lv_error) = ``.
+    DATA(lv_objects) = 0.
+    TRY.
+        " objects ATC cannot check (e.g. launchpad content) are left out instead of failing the run
+        cl_satc_object_set_factory=>validate_object_keys( EXPORTING i_object_keys       = lt_keys
+                                                          IMPORTING e_valid_object_keys = DATA(lt_valid) ).
+        lv_objects = lines( lt_valid ).
+        IF lt_valid IS NOT INITIAL.
+          DATA(lo_set)     = cl_satc_object_set_factory=>create_for_object_keys( lt_valid ).
+          DATA(lo_factory) = NEW cl_satc_api_factory( ).
+          DATA(lo_config)  = lo_factory->create_run_configuration(
+                                 i_object_set  = lo_set
+                                 i_description = CONV #( |ABAP Installation Kit: { is_repo-name }| ) ).
+          lo_factory->create_run_controller( lo_config )->run( IMPORTING e_result_access = DATA(lo_access) ).
+          lo_access->get_findings( IMPORTING e_findings = lt_findings ).
+        ENDIF.
+      CATCH cx_root INTO DATA(lx_atc).
+        lv_error = exception_text( lx_atc ).
+    ENDTRY.
+    DATA(lv_p1) = 0.
+    DATA(lv_p1_std) = 0.
+    DATA(lv_p2) = 0.
+    DATA(lv_p3) = 0.
+    DATA lt_p1_objects TYPE string_table.
+    LOOP AT lt_findings INTO DATA(ls_finding) WHERE exceptn IS INITIAL.
+      CASE ls_finding-kind.
+        WHEN 'E'.
+          lv_p1 += 1.
+          READ TABLE lt_tadir INTO DATA(ls_object) WITH KEY object = ls_finding-objtype obj_name = ls_finding-objname.
+          IF sy-subrc = 0 AND is_standard( ls_object-devclass ) = abap_true.
+            lv_p1_std += 1.
+          ELSEIF NOT line_exists( lt_p1_objects[ table_line = CONV string( ls_finding-objname ) ] )
+             AND lines( lt_p1_objects ) < 5.
+            APPEND CONV string( ls_finding-objname ) TO lt_p1_objects.
+          ENDIF.
+        WHEN 'W'.
+          lv_p2 += 1.
+        WHEN OTHERS.
+          lv_p3 += 1.
+      ENDCASE.
+    ENDLOOP.
+    add( i_kind = c_install i_category = 'VERIFY_ATC' i_object = 'DEVC' i_name = CONV #( is_repo-package )
+         i_ok   = xsdbool( lv_error IS INITIAL AND lv_p1 = 0 )
+         i_warn = xsdbool( lv_error IS INITIAL AND lv_p1 > 0 )
+         i_info = COND #( WHEN lv_error IS NOT INITIAL
+                            THEN |{ is_repo-name }: ATC could not run|
+                          ELSE |{ is_repo-name }: ATC { lv_p1 } priority 1| &&
+                               COND string( WHEN lv_p1_std > 0 THEN | ({ lv_p1_std } in Standard ABAP objects)| ) &&
+                               |, { lv_p2 } priority 2, { lv_p3 } priority 3 in { lv_objects } object(s)| &&
+                               COND string( WHEN lt_p1_objects IS NOT INITIAL
+                                            THEN |; priority 1 in { concat_lines_of( table = lt_p1_objects sep = `, ` ) }| ) ) ).
+    IF lv_error IS NOT INITIAL.
+      ASSIGN mt_issues[ lines( mt_issues ) ] TO FIELD-SYMBOL(<ls_atc>).
+      <ls_atc>-result = |ERROR: { lv_error }|.
+      <ls_atc>-status = c_open.
+    ENDIF.
+  ENDMETHOD.
+
+
   METHOD repo_catalog.
     " installation order = order of the installation descriptor (ABAP-PRC: tools first - decoupled,
     " nothing depends on them -, core, demos and tests); selected in the repository popup or S_REPO
@@ -6279,6 +6501,9 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_langv.
   lcl_kit=>show_help( 'P_LANGV' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_wl.
   lcl_kit=>show_help( 'P_WL' ).
+
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_verify.
+  lcl_kit=>show_help( 'P_VERIFY' ).
 
 START-OF-SELECTION.
   NEW lcl_kit( )->run( ).
