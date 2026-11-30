@@ -260,8 +260,10 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
     SELECTION-SCREEN COMMENT 1(31) t_url FOR FIELD p_url MODIF ID url.
-    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 50 LOWER CASE MODIF ID url
+    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 38 LOWER CASE MODIF ID url
                      DEFAULT 'https://github.com/brandeis-consulting/abap-prc'.
+    " reads the installation descriptor of the entry repository again (repositories, defaults)
+    SELECTION-SCREEN PUSHBUTTON 73(10) b_load USER-COMMAND load MODIF ID url.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
     SELECTION-SCREEN COMMENT 1(31) t_all FOR FIELD p_all MODIF ID all.
@@ -1157,6 +1159,7 @@ CLASS lcl_kit IMPLEMENTATION.
     t_b02    = 'Installation'.
     t_srvb   = 'Service binding'.
     t_url    = 'Entry repository (GitHub)'.
+    b_load   = '@42@Load'.
     t_all    = 'Root package (all below)'.
     t_trkorr = 'Record changes in request'.
     t_test   = 'Test run only (nothing is changed)'.
@@ -1289,6 +1292,12 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD screen_check.
+    " "Load": read the descriptor again and give the repository check boxes their defaults (PBO)
+    " the settings that came from the previous descriptor go as well (another project, other packages)
+    IF sscrfields-ucomm = 'LOAD'.
+      CLEAR: gv_desc_url, gv_repo_key, p_all, p_tplac, p_tplnac, p_man, p_mannac, p_role, p_bcat, s_pref[].
+      RETURN.
+    ENDIF.
     " a real run in a root package with change recording needs a request: every change is recorded
     CHECK sscrfields-ucomm = 'ONLI'.
     IF p_depl = abap_true AND p_srvb IS INITIAL.
