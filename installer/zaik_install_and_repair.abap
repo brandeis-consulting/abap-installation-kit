@@ -19,8 +19,8 @@
 *& Installation descriptor: installer/installation-descriptor.json in
 *& the entry repository (P_URL), read via HTTPS from
 *& raw.githubusercontent.com (branch main), else through abapGit. It
-*& names the root package, the packages for manual content, optional
-*& template packages, the package structure with the ABAP language version
+*& names the root package, the packages for Fiori and authorization
+*& content, optional template packages, the package structure with the ABAP language version
 *& of every package, the repositories (order = installation order,
 *& optional or required, dependencies), the launchpad catalogs, role
 *& and business catalog. The project's object names come from the file
@@ -88,10 +88,15 @@
 *&                let the kit create it again). Packages not in the
 *&                descriptor take the language version of the nearest
 *&                parent that is; the root is ABAP for Cloud Development
-*&  MANUAL_CONTENT service group, SU22 values, technical catalog, object
-*&                types (G4BA SUSH UIAC NONT RONT) in a repository tree:
-*&                move to P_MAN / P_MANNAC - installed manually, otherwise
-*&                abapGit tries to delete them on every pull
+*&  FIORI_AUTH    Fiori and authorization content (service group, SU22
+*&                values, technical catalog, launchpad app, object types:
+*&                G4BA SUSH UIAC UIAD NONT RONT) elsewhere in the root
+*&                tree: move to P_FAC / P_FACNAC - in a repository tree
+*&                abapGit tries to delete it on every pull (UIAD only from
+*&                outside the repositories)
+*&  PKG_OBSOLETE  empty package of the root tree that nothing asks for
+*&                (descriptor, repository, content package), e.g. of an
+*&                earlier name: delete (CRITICAL, abapGit API, recorded)
 *& Prio 2 - installation (order of the descriptor; a repository waits
 *& for the repositories it depends on):
 *&  REPO_MISSING  no abapGit repository for the package: register it
@@ -313,8 +318,8 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
   SELECTION-SCREEN END OF LINE.
   " deploy mode: the package for the launchpad content (otherwise from the installation descriptor)
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_mannac FOR FIELD p_mannac MODIF ID dep.
-    PARAMETERS p_mannac TYPE devclass MODIF ID dep.
+    SELECTION-SCREEN COMMENT 1(31) t_facnac FOR FIELD p_facnac MODIF ID dep.
+    PARAMETERS p_facnac TYPE devclass MODIF ID dep.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
     SELECTION-SCREEN COMMENT 1(31) t_trkorr FOR FIELD p_trkorr.
@@ -342,7 +347,7 @@ PARAMETERS p_nodisp TYPE abap_bool NO-DISPLAY.
 " packages and object set (defaults from the installation descriptor)
 PARAMETERS p_tplac TYPE devclass NO-DISPLAY.
 PARAMETERS p_tplnac TYPE devclass NO-DISPLAY.
-PARAMETERS p_man TYPE devclass NO-DISPLAY.
+PARAMETERS p_fac TYPE devclass NO-DISPLAY.
 SELECT-OPTIONS s_root FOR tdevc-devclass NO INTERVALS NO-DISPLAY.
 SELECT-OPTIONS s_pref FOR tadir-obj_name NO INTERVALS NO-DISPLAY.
 PARAMETERS p_aikpar TYPE devclass NO-DISPLAY.
@@ -405,7 +410,8 @@ CLASS lcl_descriptor DEFINITION FINAL.
              schema_version      TYPE i,
              root_package        TYPE string,
              templates           TYPE ty_pair,
-             manual_content      TYPE ty_pair,
+             fiori_auth_content  TYPE ty_pair,   " packages for Fiori and authorization content
+             manual_content      TYPE ty_pair,   " earlier name of fioriAuthContent (still read)
              packages            TYPE STANDARD TABLE OF ty_package WITH EMPTY KEY,
              repositories        TYPE STANDARD TABLE OF ty_repository WITH EMPTY KEY,
              launchpad           TYPE ty_launchpad,
@@ -480,8 +486,12 @@ CLASS lcl_descriptor IMPLEMENTATION.
     gs-root_package = to_upper( condense( gs-root_package ) ).
     gs-templates-abap_cloud         = to_upper( condense( gs-templates-abap_cloud ) ).
     gs-templates-standard_abap      = to_upper( condense( gs-templates-standard_abap ) ).
-    gs-manual_content-abap_cloud    = to_upper( condense( gs-manual_content-abap_cloud ) ).
-    gs-manual_content-standard_abap = to_upper( condense( gs-manual_content-standard_abap ) ).
+    IF gs-fiori_auth_content IS INITIAL.
+      gs-fiori_auth_content = gs-manual_content.   " descriptors written before the rename
+    ENDIF.
+    CLEAR gs-manual_content.
+    gs-fiori_auth_content-abap_cloud    = to_upper( condense( gs-fiori_auth_content-abap_cloud ) ).
+    gs-fiori_auth_content-standard_abap = to_upper( condense( gs-fiori_auth_content-standard_abap ) ).
     LOOP AT gs-packages ASSIGNING FIELD-SYMBOL(<ls_package>).
       <ls_package>-name   = to_upper( condense( <ls_package>-name ) ).
       <ls_package>-parent = to_upper( condense( <ls_package>-parent ) ).
@@ -988,7 +998,12 @@ CLASS lcl_kit DEFINITION FINAL.
     " package structure and attributes
     METHODS find_missing_packages.
     METHODS find_package_attributes.
-    METHODS find_manual_content.
+    METHODS find_fiori_auth.
+    METHODS find_obsolete_packages.
+    " packages the installation asks for: root, descriptor (incl. derived ones), repository trees
+    METHODS known_packages RETURNING VALUE(rt) TYPE tt_devclass.
+    " package for Fiori and authorization content of the language version of the given package
+    METHODS fac_target IMPORTING i_devclass TYPE devclass RETURNING VALUE(r) TYPE devclass.
     METHODS move_object IMPORTING i_object TYPE trobjtype i_name TYPE sobj_name i_target TYPE devclass
                                   i_test   TYPE abap_bool
                         RETURNING VALUE(r) TYPE string.
@@ -1104,7 +1119,7 @@ CLASS lcl_kit IMPLEMENTATION.
     t_depl   = 'Deploy one app (launchpad, SU24) of a service binding'.
     t_b02    = 'Execution'.
     t_srvb   = 'Service binding'.
-    t_mannac = 'Package for launchpad content'.
+    t_facnac = 'Package for launchpad content'.
     t_trkorr = 'Record changes in request'.
     t_test   = 'Test run only (nothing is changed)'.
     t_force  = 'Do everything needed, incl. CRITICAL steps (no questions)'.
@@ -1124,11 +1139,11 @@ CLASS lcl_kit IMPLEMENTATION.
     IF p_tplnac IS INITIAL.
       p_tplnac = ls_desc-templates-standard_abap.
     ENDIF.
-    IF p_man IS INITIAL.
-      p_man = ls_desc-manual_content-abap_cloud.
+    IF p_fac IS INITIAL.
+      p_fac = ls_desc-fiori_auth_content-abap_cloud.
     ENDIF.
-    IF p_mannac IS INITIAL.
-      p_mannac = ls_desc-manual_content-standard_abap.
+    IF p_facnac IS INITIAL.
+      p_facnac = ls_desc-fiori_auth_content-standard_abap.
     ENDIF.
     IF i_proposals = abap_true.
       IF p_role IS INITIAL.
@@ -1208,7 +1223,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " "Load": read the descriptor again and give the repository check boxes their defaults (PBO)
     " the settings that came from the previous descriptor go as well (another project, other packages)
     IF sscrfields-ucomm = 'LOAD'.
-      CLEAR: gv_desc_url, gv_repo_key, p_all, p_tplac, p_tplnac, p_man, p_mannac, p_role, p_bcat, s_pref[].
+      CLEAR: gv_desc_url, gv_repo_key, p_all, p_tplac, p_tplnac, p_fac, p_facnac, p_role, p_bcat, s_pref[].
       gv_load = abap_true.
       RETURN.
     ELSEIF sscrfields-ucomm IS INITIAL.
@@ -1225,8 +1240,8 @@ CLASS lcl_kit IMPLEMENTATION.
     IF p_depl = abap_true AND p_srvb IS INITIAL.
       MESSAGE `Deploy one app: enter the service binding` TYPE 'E'.
     ENDIF.
-    " deploy mode: the launchpad content goes to P_MANNAC
-    DATA(lv_package) = COND devclass( WHEN p_depl = abap_true THEN p_mannac ELSE p_all ).
+    " deploy mode: the launchpad content goes to P_FACNAC
+    DATA(lv_package) = COND devclass( WHEN p_depl = abap_true THEN p_facnac ELSE p_all ).
     CHECK p_test = abap_false AND p_trkorr IS INITIAL AND lv_package IS NOT INITIAL.
     SELECT SINGLE korrflag FROM tdevc WHERE devclass = @lv_package INTO @DATA(lv_record).
     IF lv_record = abap_true.
@@ -1319,10 +1334,11 @@ CLASS lcl_kit IMPLEMENTATION.
                   `Cloud only. An installation descriptor may propose it (key templates, optional).`.
         lv_reversible = `Package attributes: in SE21/ADT.`.
         lv_transport = `Package changes are recorded in the request (R3TR DEVC).`.
-      WHEN 'P_MAN' OR 'P_MANNAC'.
-        lv_what = `Package for content that is installed manually and is not part of a repository (service ` &&
+      WHEN 'P_FAC' OR 'P_FACNAC'.
+        lv_what = `Package for Fiori and authorization content, which is not part of a repository (service ` &&
                   `groups, SU22 values, technical catalogs, launchpad apps): the kit moves such objects there ` &&
-                  `(MANUAL_CONTENT) and creates the launchpad content there. Default from the installation descriptor. ` &&
+                  `(FIORI_AUTH) and creates the launchpad content there. Default from the installation ` &&
+                  `descriptor (key fioriAuthContent; the earlier key manualContent is still read). ` &&
                   `Deploy one app: the Standard ABAP package receives the catalog and the launchpad app.`.
         lv_reversible = `Moved objects: move them back.`.
         lv_transport = `Moves and new content are recorded in the request.`.
@@ -1832,7 +1848,8 @@ CLASS lcl_kit IMPLEMENTATION.
     IF has_blocking( ) = abap_false.
       find_missing_packages( ).
       find_package_attributes( ).
-      find_manual_content( ).
+      find_fiori_auth( ).
+      find_obsolete_packages( ).
       find_record_packages( ).
     ENDIF.
 
@@ -1897,7 +1914,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     " deterministic order: precondition, packages, repositories in catalog order (tools, core,
     " demos, tests), activation - then everything else
-    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `MANUAL_CONTENT` )
+    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `FIORI_AUTH` ) ( `PKG_OBSOLETE` )
                                          ( `TADIR_DELFLAG` ) ( `TADIR_STALE` ) ( `REPO_MISSING` ) ( `REPO_RELEASE` ) ( `RELEASE_OBJ` )
                                          ( `REPO_PULL` ) ( `INACTIVE` ) ).
     LOOP AT lt_order INTO DATA(lv_category).
@@ -2097,7 +2114,8 @@ CLASS lcl_kit IMPLEMENTATION.
   METHOD is_critical.
     " critical = no official API for the change, data is deleted, or uninstall
     r = xsdbool( i_category = 'LANG_DASH' OR i_category = 'DRAFT_NOTADIR' OR i_category = 'G4BA_NOHASH'
-              OR i_category = 'RELEASE_OBJ' OR i_category = 'TADIR_DELFLAG' OR i_category CP 'UNINST_*' ).
+              OR i_category = 'RELEASE_OBJ' OR i_category = 'TADIR_DELFLAG' OR i_category CP 'UNINST_*'
+              OR i_category = 'PKG_OBSOLETE' ).
   ENDMETHOD.
 
 
@@ -2134,8 +2152,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `descriptor. The package API cannot change it (IF_PACKAGE has no setter; only a direct ` &&
                                  `table change could - not done by the kit). While the package is empty: delete it, the ` &&
                                  `next run creates it with the right language version.`
-      WHEN 'MANUAL_CONTENT' THEN `Moves the object to the package for manual content (TR_TADIR_INTERFACE) and records it ` &&
+      WHEN 'FIORI_AUTH'     THEN `Moves the object to the package for Fiori and authorization content (TR_TADIR_INTERFACE) and records it ` &&
                                  `in P_TRKORR. Long-term: abapGit no longer tries to delete it on every pull. Reversible: move back.`
+      WHEN 'PKG_OBSOLETE'   THEN `CRITICAL: deletes an empty package of the root tree (with its empty subpackages, abapGit ` &&
+                                 `API, recorded in P_TRKORR) that nothing asks for any more: not in the installation ` &&
+                                 `descriptor, no repository, no package for Fiori and authorization content - e.g. the ` &&
+                                 `packages of an earlier name after FIORI_AUTH moved their content. A transport deletes ` &&
+                                 `them in the follow-on systems as well. Reversible: create the package again.`
       WHEN 'PKG_RECORD'     THEN `Creates a subpackage of a repository that abapGit could not create ("Change recording ` &&
                                  `must be activated") via the package API with change recording, parent from the ` &&
                                  `repository folders, recorded in P_TRKORR; the next pull fills it. Reversible: delete it.`
@@ -2185,11 +2208,11 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'AUTH_REQUEST'   THEN `Hint only: send this text to the role administration (Basis). With SU24 proposals ` &&
                                  `PFCG proposes the values when the service or job catalog is added to the role menu.`
       WHEN 'LP_CATALOG'     THEN `Creates the technical catalog (UIAC) with SAP's launchpad API CL_SUI_TM_CAT_WRITER ` &&
-                                 `in the Standard ABAP package for manual content (P_MANNAC), recorded in P_TRKORR - a ` &&
+                                 `in the Standard ABAP package for Fiori and authorization content (P_FACNAC), recorded in P_TRKORR - a ` &&
                                  `transport brings it to the follow-on systems. Never overwrites. Business catalogs, spaces ` &&
                                  `and roles stay with the role administration (client-dependent). Reversible: delete the UIAC.`
       WHEN 'LP_APP'         THEN `Creates the launchpad app descriptor item (UIAD: target mapping and tile) with SAP's ` &&
-                                 `launchpad API CL_SUI_TM_APP_WRITER in P_MANNAC, recorded in P_TRKORR. Only when the BSP ` &&
+                                 `launchpad API CL_SUI_TM_APP_WRITER in P_FACNAC, recorded in P_TRKORR. Only when the BSP ` &&
                                  `exists; never overwrites (found by catalog, semantic object and action). App and tile ` &&
                                  `ID are derived from catalog, semantic object and action (MD5), so a new installation ` &&
                                  `gets the same IDs and business catalogs keep working. Clear the ` &&
@@ -3041,7 +3064,7 @@ CLASS lcl_kit IMPLEMENTATION.
       SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_catalog).
       IF sy-subrc <> 0.
         add( i_kind = c_install i_category = 'LP_CATALOG' i_object = 'UIAC' i_name = CONV #( ls_catalog-id )
-             i_devclass = p_mannac
+             i_devclass = p_facnac
              i_info = |Technical launchpad catalog missing (defined in { mv_content_sources })|
              i_action = 'Create (launchpad API)' ).
       ELSE.
@@ -3063,7 +3086,7 @@ CLASS lcl_kit IMPLEMENTATION.
       IF tadir_exists( i_object = 'WAPA' i_name = CONV #( ls_app-bsp ) ) = abap_false.
         CONTINUE.   " app of a repository that is not installed (yet)
       ENDIF.
-      add( i_kind = c_install i_category = 'LP_APP' i_object = 'UIAD' i_name = lv_name i_devclass = p_mannac
+      add( i_kind = c_install i_category = 'LP_APP' i_object = 'UIAD' i_name = lv_name i_devclass = p_facnac
            i_info = |Launchpad app missing: { ls_app-ui5_app_id } (BSP { ls_app-bsp }) in catalog { ls_app-catalog }|
            i_action = 'Create (launchpad API)' ).
       CLEAR lv_app_id.
@@ -3120,9 +3143,9 @@ CLASS lcl_kit IMPLEMENTATION.
            i_info = |Service binding { lv_srvb } does not exist| ).
       RETURN.
     ENDIF.
-    IF p_mannac IS INITIAL.
+    IF p_facnac IS INITIAL.
       add( i_prio = 0 i_kind = c_install i_category = 'DEPL_SRVB' i_object = 'DEVC' i_name = lv_srvb
-           i_info = `Enter the package for launchpad content (Manual content, Standard ABAP)` ).
+           i_info = `Enter the package for launchpad content (Fiori and authorization content, Standard ABAP)` ).
       RETURN.
     ENDIF.
     find_content( ).
@@ -3220,12 +3243,12 @@ CLASS lcl_kit IMPLEMENTATION.
       r = `ERROR: not in a deployment descriptor`.
       RETURN.
     ENDIF.
-    IF p_mannac IS INITIAL.
-      r = `ERROR: P_MANNAC (package for manual content, Standard ABAP) is empty`.
+    IF p_facnac IS INITIAL.
+      r = `ERROR: P_FACNAC (package for Fiori and authorization content, Standard ABAP) is empty`.
       RETURN.
     ENDIF.
     IF i_test = abap_true.
-      r = |Create UIAC { i_name } in { p_mannac } (launchpad API), record in { p_trkorr }|.
+      r = |Create UIAC { i_name } in { p_facnac } (launchpad API), record in { p_trkorr }|.
       RETURN.
     ENDIF.
     SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_exists).
@@ -3242,11 +3265,11 @@ CLASS lcl_kit IMPLEMENTATION.
                                              title_table = VALUE #( FOR ls_title IN ls_catalog-titles
                                                                     ( langu = ls_title-langu
                                                                       title = ls_title-title ) ) ) ).
-        lo_writer->write_to_database( iv_package                  = p_mannac
+        lo_writer->write_to_database( iv_package                  = p_facnac
                                       iv_transport                = p_trkorr
                                       iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
                                       iv_do_data_base_commit      = abap_true ).
-        r = |Created in { p_mannac }, recorded in { p_trkorr }|.
+        r = |Created in { p_facnac }, recorded in { p_trkorr }|.
       CATCH cx_root INTO DATA(lx_error).
         r = |ERROR: { exception_text( lx_error ) }|.
     ENDTRY.
@@ -3266,8 +3289,8 @@ CLASS lcl_kit IMPLEMENTATION.
       r = `ERROR: not in a deployment descriptor`.
       RETURN.
     ENDIF.
-    IF p_mannac IS INITIAL.
-      r = `ERROR: P_MANNAC (package for manual content, Standard ABAP) is empty`.
+    IF p_facnac IS INITIAL.
+      r = `ERROR: P_FACNAC (package for Fiori and authorization content, Standard ABAP) is empty`.
       RETURN.
     ENDIF.
     " the catalog first (LP_APP sorts before LP_CATALOG)
@@ -3281,7 +3304,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_icf) = |/sap/bc/ui5_ui5/sap/{ to_lower( ls_app-bsp ) }|.
     IF i_test = abap_true.
-      r = |Create UIAD { ls_app-ui5_app_id } ({ lv_icf }) in { p_mannac } (launchpad API), record in { p_trkorr }|.
+      r = |Create UIAD { ls_app-ui5_app_id } ({ lv_icf }) in { p_facnac } (launchpad API), record in { p_trkorr }|.
       RETURN.
     ENDIF.
     TRY.
@@ -3309,14 +3332,14 @@ CLASS lcl_kit IMPLEMENTATION.
                                                            ( langu         = ls_text-langu
                                                              tile_title    = ls_text-title
                                                              tile_subtitle = ls_text-subtitle ) ) ) ) ).
-        lo_writer->write_to_database( iv_package                  = p_mannac
+        lo_writer->write_to_database( iv_package                  = p_facnac
                                       iv_transport                = p_trkorr
                                       iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
                                       iv_do_data_base_commit      = abap_true ).
         SELECT SINGLE app_id FROM sui_tm_mm_app
           WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
           INTO @DATA(lv_app_id).
-        r = COND #( WHEN sy-subrc = 0 THEN |Created UIAD { lv_app_id } in { p_mannac }, recorded in { p_trkorr }|
+        r = COND #( WHEN sy-subrc = 0 THEN |Created UIAD { lv_app_id } in { p_facnac }, recorded in { p_trkorr }|
                     ELSE `ERROR: written, but not found afterwards` ).
       CATCH cx_root INTO DATA(lx_error).
         r = |ERROR: { exception_text( lx_error ) }|.
@@ -3951,7 +3974,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " package structure below the root from the installation descriptor (parent ROOT = P_ALL);
     " translations of the descriptions come with the repositories or the translation tool - the
     " kit writes no texts directly. Derived first (parents before children): the package of every
-    " repository (abapGit needs it to register the repository) and the packages for manual content
+    " repository (abapGit needs it to register the repository) and the packages for Fiori and authorization content
     " (in no repository) - the descriptor lists them only to give another parent or text. Its
     " "packages" then only need what abapGit cannot create right: a package with another ABAP
     " language version than its parent (abapGit takes the parent's), e.g. Standard ABAP below ABAP Cloud
@@ -3960,14 +3983,14 @@ CLASS lcl_kit IMPLEMENTATION.
       APPEND VALUE #( devclass = ls_repo-package parentcl = p_all
                       text_en  = |{ ls_repo-name } ({ p_all })| ) TO rt.
     ENDLOOP.
-    IF p_man IS NOT INITIAL AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_man ) ] ).
-      APPEND VALUE #( devclass = p_man parentcl = p_all
-                      text_en  = 'Content installed manually (not in a repository)' ) TO rt.
+    IF p_fac IS NOT INITIAL AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_fac ) ] ).
+      APPEND VALUE #( devclass = p_fac parentcl = p_all
+                      text_en  = 'Fiori and authorization content (not in a repository)' ) TO rt.
     ENDIF.
-    IF p_mannac IS NOT INITIAL AND p_mannac <> p_man
-       AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_mannac ) ] ).
-      APPEND VALUE #( devclass = p_mannac parentcl = COND #( WHEN p_man IS NOT INITIAL THEN p_man ELSE p_all )
-                      text_en  = 'Content installed manually - Standard ABAP' ) TO rt.
+    IF p_facnac IS NOT INITIAL AND p_facnac <> p_fac
+       AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_facnac ) ] ).
+      APPEND VALUE #( devclass = p_facnac parentcl = COND #( WHEN p_fac IS NOT INITIAL THEN p_fac ELSE p_all )
+                      text_en  = 'Fiori and authorization content - Standard ABAP' ) TO rt.
     ENDIF.
     LOOP AT lcl_descriptor=>gs-packages INTO DATA(ls_package) WHERE name IS NOT INITIAL AND parent IS NOT INITIAL.
       APPEND VALUE #( devclass = ls_package-name
@@ -3990,16 +4013,16 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD language_of.
     " explicit in the installation descriptor: the package itself or the nearest parent listed there
-    " (templates and packages for manual content by their kind); the root and everything without
+    " (templates and packages for Fiori and authorization content by their kind); the root and everything without
     " such a parent: ABAP for Cloud Development
     DATA lv_parent TYPE devclass.
     r = '5'.
     DATA(lv_pack) = i_devclass.
     DO 30 TIMES.
-      IF lv_pack = p_tplnac OR lv_pack = p_mannac.
+      IF lv_pack = p_tplnac OR lv_pack = p_facnac.
         r = space.
         RETURN.
-      ELSEIF lv_pack = p_tplac OR lv_pack = p_man OR lv_pack = p_all.
+      ELSEIF lv_pack = p_tplac OR lv_pack = p_fac OR lv_pack = p_all.
         RETURN.
       ENDIF.
       READ TABLE lcl_descriptor=>gs-packages INTO DATA(ls_package) WITH KEY name = CONV string( lv_pack ).
@@ -4111,7 +4134,11 @@ CLASS lcl_kit IMPLEMENTATION.
                     |packages need HOME, HOME records changes)|
            i_action = 'Set attributes (package API)' ).
     ENDIF.
+    " only packages the installation asks for: others (e.g. of an earlier name, PKG_OBSOLETE) have no
+    " expected language version or attributes
+    DATA(lt_known) = known_packages( ).
     LOOP AT lt_tree INTO DATA(lv_pack) FROM 2.   " line 1 = root package: prio 0
+      CHECK line_exists( lt_known[ table_line = lv_pack ] ).
       DATA(ls_tadir) = VALUE ty_tadir( object = 'DEVC' obj_name = lv_pack devclass = lv_pack ).
       SELECT SINGLE dlvunit, package_kind, pdevclass, korrflag FROM tdevc WHERE devclass = @lv_pack INTO @DATA(ls_old).
       CHECK sy-subrc = 0.       " no TDEVC: ORPHAN_TADIR
@@ -4387,25 +4414,96 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD find_manual_content.
-    " service groups, SU22 values, technical catalogs and object types are installed manually
-    " (decision 18.11.): in a repository tree abapGit would try to delete them on every pull
+  METHOD find_fiori_auth.
+    " Fiori and authorization content - service groups, SU22 values, technical catalogs, launchpad
+    " apps, object types - is in no repository (decision 18.11.): in a repository tree abapGit would
+    " try to delete it on every pull. It belongs into P_FAC / P_FACNAC; found anywhere else in the
+    " root tree (also in packages of an earlier name, e.g. *_MANUAL) it is moved there
     DATA lr_tree TYPE RANGE OF devclass.
-    lr_tree = VALUE #( FOR lv_pack IN root_tree( ) WHERE ( table_line <> p_man AND table_line <> p_mannac )
+    lr_tree = VALUE #( FOR lv_pack IN root_tree( ) WHERE ( table_line <> p_fac AND table_line <> p_facnac )
                        ( sign = 'I' option = 'EQ' low = lv_pack ) ).
     CHECK lr_tree IS NOT INITIAL.
     SELECT object, obj_name, devclass FROM tadir
-      WHERE pgmid = 'R3TR' AND object IN ('G4BA','SUSH','UIAC','NONT','RONT')
+      WHERE pgmid = 'R3TR' AND object IN ('G4BA','SUSH','UIAC','UIAD','NONT','RONT')
         AND devclass IN @lr_tree AND delflag = @space
       INTO TABLE @DATA(lt_objects).
+    " launchpad apps (UIAD) only from outside the repositories: a project may deliver them by abapGit
+    DATA lr_repo_tree TYPE RANGE OF devclass.
+    LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL.
+      lr_repo_tree = VALUE #( BASE lr_repo_tree FOR lv_sub IN subtree( CONV #( ls_repo-package ) )
+                              ( sign = 'I' option = 'EQ' low = lv_sub ) ).
+    ENDLOOP.
     LOOP AT lt_objects INTO DATA(ls_object).
-      DATA(lv_target) = COND devclass( WHEN is_standard( ls_object-devclass ) = abap_true THEN p_mannac ELSE p_man ).
+      CHECK ls_object-object <> 'UIAD' OR lr_repo_tree IS INITIAL OR ls_object-devclass NOT IN lr_repo_tree.
+      DATA(lv_target) = fac_target( ls_object-devclass ).
       CHECK lv_target IS NOT INITIAL.
-      add( i_prio = 1 i_kind = c_struct i_category = 'MANUAL_CONTENT' i_object = ls_object-object
+      add( i_prio = 1 i_kind = c_struct i_category = 'FIORI_AUTH' i_object = ls_object-object
            i_name = ls_object-obj_name i_devclass = ls_object-devclass
-           i_info = |Installed manually, not part of a repository: in { ls_object-devclass } abapGit would try to delete it on every pull|
+           i_info = |Fiori and authorization content in { ls_object-devclass }: belongs into the package for it (not in a repository)|
            i_action = |Move to { lv_target }| ).
     ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD find_obsolete_packages.
+    " empty packages of the root tree that nothing asks for any more - neither the installation
+    " descriptor, a repository nor the packages for Fiori and authorization content - e.g. the
+    " packages of an earlier name (*_MANUAL) once FIORI_AUTH moved their content. Read from the
+    " system, not from names: only the topmost package of an empty subtree is listed, the deletion
+    " takes its subpackages along. Without a descriptor nothing is known to be obsolete
+    CHECK lcl_descriptor=>gs-repositories IS NOT INITIAL.
+    DATA lr_keep TYPE RANGE OF devclass.
+    DATA lr_sub  TYPE RANGE OF devclass.
+    DATA lt_candidates TYPE tt_devclass.
+    lr_keep = VALUE #( FOR lv_known IN known_packages( ) ( sign = 'I' option = 'EQ' low = lv_known ) ).
+    LOOP AT root_tree( ) INTO DATA(lv_pack) WHERE table_line NOT IN lr_keep.
+      DATA(lt_sub) = subtree( lv_pack ).
+      lr_sub = VALUE #( FOR lv_sub IN lt_sub ( sign = 'I' option = 'EQ' low = lv_sub ) ).
+      " a package that is still needed below it, or any object in the subtree: not obsolete
+      LOOP AT lt_sub TRANSPORTING NO FIELDS WHERE table_line IN lr_keep.
+        EXIT.
+      ENDLOOP.
+      CHECK sy-subrc <> 0.
+      SELECT COUNT(*) FROM tadir
+        WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_sub AND delflag = @space
+        INTO @DATA(lv_objects).
+      CHECK lv_objects = 0.
+      APPEND lv_pack TO lt_candidates.
+    ENDLOOP.
+    LOOP AT lt_candidates INTO lv_pack.
+      SELECT SINGLE parentcl FROM tdevc WHERE devclass = @lv_pack INTO @DATA(lv_parent).
+      CHECK NOT line_exists( lt_candidates[ table_line = lv_parent ] ).
+      add( i_prio = 1 i_kind = c_struct i_category = 'PKG_OBSOLETE' i_object = 'DEVC' i_name = CONV #( lv_pack )
+           i_devclass = lv_pack
+           i_info = |Empty package { lv_pack } ({ lines( subtree( lv_pack ) ) } incl. subpackages): not in the | &&
+                    |installation descriptor, no repository, no package for Fiori and authorization content|
+           i_action = 'Delete package(s)' ).
+      CLEAR lv_parent.
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD known_packages.
+    rt = VALUE #( ( p_all ) ).
+    LOOP AT expected_packages( ) INTO DATA(ls_expected).
+      APPEND ls_expected-devclass TO rt.
+    ENDLOOP.
+    LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL.
+      APPEND LINES OF subtree( CONV #( ls_repo-package ) ) TO rt.
+    ENDLOOP.
+    SORT rt BY table_line.
+    DELETE ADJACENT DUPLICATES FROM rt COMPARING table_line.
+  ENDMETHOD.
+
+
+  METHOD fac_target.
+    " by the language version the package really has (also for a package the descriptor no longer
+    " knows, e.g. of an earlier name): Standard ABAP content needs the Standard ABAP package
+    SELECT SINGLE package_kind FROM tdevc WHERE devclass = @i_devclass INTO @DATA(lv_kind).
+    r = COND #( WHEN sy-subrc = 0 AND lv_kind = space THEN p_facnac
+                WHEN sy-subrc = 0                     THEN p_fac
+                WHEN is_standard( i_devclass ) = abap_true THEN p_facnac
+                ELSE p_fac ).
   ENDMETHOD.
 
 
@@ -5638,12 +5736,19 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = create_package( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'PKG_ATTR'.
         lv_result = copy_package_attributes( i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'MANUAL_CONTENT'.
-        lv_result = move_object( i_object = cs_issue-object
-                                 i_name   = cs_issue-obj_name
-                                 i_target = COND #( WHEN is_standard( cs_issue-devclass ) = abap_true
-                                                    THEN p_mannac ELSE p_man )
-                                 i_test   = i_test ).
+      WHEN 'PKG_OBSOLETE'.
+        lv_result = delete_packages( i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'FIORI_AUTH'.
+        DATA(lv_fac) = fac_target( cs_issue-devclass ).
+        " test run: the target package may come only with this run (PKG_MISSING runs before)
+        IF i_test = abap_true AND package_exists( lv_fac ) = abap_false.
+          lv_result = |Move to { lv_fac } (created before in the same run, PKG_MISSING)|.
+        ELSE.
+          lv_result = move_object( i_object = cs_issue-object
+                                   i_name   = cs_issue-obj_name
+                                   i_target = lv_fac
+                                   i_test   = i_test ).
+        ENDIF.
         IF i_test = abap_false AND lv_result NS 'ERROR'.
           lv_result = |{ lv_result } / { record_object( i_object = cs_issue-object i_name = cs_issue-obj_name ) }|.
         ENDIF.
@@ -5746,7 +5851,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " tests, demos, core, tools). A repository waits while repositories that depend on it are
     " installed. One step per repository and round: content (abapGit purge: objects, packages,
     " registration) -> left-over packages -> left-over registration. With all repositories also the
-    " rest of the root tree (manual content); the empty root package stays for a new installation.
+    " rest of the root tree (Fiori and authorization content); the empty root package stays for a new installation.
     DATA lt_waiting TYPE string_table.
 
     IF repo_selected( ) = abap_false.
@@ -5861,7 +5966,7 @@ CLASS lcl_kit IMPLEMENTATION.
       APPEND LINES OF ls_repo-depends TO lt_waiting.
     ENDLOOP.
 
-    " rest of the root tree (manual content): only when all repositories go and are gone
+    " rest of the root tree (Fiori and authorization content): only when all repositories go and are gone
     CHECK all_selected( ) = abap_true.
     LOOP AT mt_issues TRANSPORTING NO FIELDS WHERE kind = c_uninst AND action IS NOT INITIAL.
       RETURN.
@@ -5895,7 +6000,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     IF lv_root_objects > 0.
       add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_OBJ' i_object = 'DEVC' i_name = CONV #( p_all )
-           i_info = |Root tree: { lv_root_objects } object(s) outside the repositories (manual content)|
+           i_info = |Root tree: { lv_root_objects } object(s) outside the repositories (Fiori and authorization content)|
            i_action = 'Delete content (abapGit)' ).
     ELSEIF lv_root_packages > 0.
       add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_PKG' i_object = 'DEVC' i_name = CONV #( p_all )
@@ -6622,8 +6727,8 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r7.
   lcl_kit=>show_help( 'P_REPOS' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r8.
   lcl_kit=>show_help( 'P_REPOS' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_mannac.
-  lcl_kit=>show_help( 'P_MANNAC' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_facnac.
+  lcl_kit=>show_help( 'P_FACNAC' ).
 
 START-OF-SELECTION.
   NEW lcl_kit( )->run( ).
