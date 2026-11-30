@@ -23,7 +23,8 @@
 *& template packages, the package structure with the ABAP language version
 *& of every package, the repositories (order = installation order,
 *& optional or required, dependencies), the launchpad catalogs, role
-*& and business catalog, and the object name patterns.
+*& and business catalog. The project's object names come from the file
+*& lists of the repositories (abapGit), not from the descriptor.
 *& P_DESC (SUBMIT only) passes the descriptor as JSON instead.
 *&
 *& Modes: "Install / update / repair" (one engine: an installation is a
@@ -473,7 +474,6 @@ CLASS lcl_descriptor DEFINITION FINAL.
              packages            TYPE STANDARD TABLE OF ty_package WITH EMPTY KEY,
              repositories        TYPE STANDARD TABLE OF ty_repository WITH EMPTY KEY,
              launchpad           TYPE ty_launchpad,
-             object_patterns     TYPE string_table,
            END OF ty_descriptor.
 
     CLASS-DATA gs        TYPE ty_descriptor READ-ONLY.
@@ -1096,6 +1096,8 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS add_plan.
     " installation via the abapGit API
     METHODS repo_catalog RETURNING VALUE(rt) TYPE tt_repo.
+    " the project's object names from the file lists of the registered repositories (S_PREF)
+    METHODS derive_object_names.
     " check after a real installation (P_VERIFY): unit tests and ATC per repository
     METHODS verify.
     METHODS verify_unit IMPORTING is_repo TYPE ty_repo.
@@ -1181,7 +1183,7 @@ CLASS lcl_kit IMPLEMENTATION.
     t_man    = 'Manual content (ABAP Cloud)'.
     t_mannac = 'Manual content (Standard ABAP)'.
     t_root   = 'Packages (incl. subpackages)'.
-    t_pref   = 'Name patterns'.
+    t_pref   = 'Object names (empty = repos)'.
     t_aikpar = 'Parent of kit contract ZAIK'.
     t_b05    = 'Advanced: Basis steps (otherwise role administration)'.
     t_basis  = 'Create role, business catalog (local), assign role to user'.
@@ -1215,11 +1217,6 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     IF p_mannac IS INITIAL.
       p_mannac = ls_desc-manual_content-standard_abap.
-    ENDIF.
-    IF s_pref[] IS INITIAL.
-      s_pref[] = VALUE #( FOR lv_pattern IN ls_desc-object_patterns
-                          ( sign = 'I' option = COND #( WHEN lv_pattern CA '*+' THEN 'CP' ELSE 'EQ' )
-                            low = to_upper( lv_pattern ) ) ).
     ENDIF.
     IF i_proposals = abap_true.
       IF p_role IS INITIAL.
@@ -1433,8 +1430,10 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_reversible = `Delete the repository and package ZAIK when no project uses it any more.`.
         lv_transport = `Package and objects are recorded in the request.`.
       WHEN 'S_PREF'.
-        lv_what = `Name patterns of the objects (default from the installation descriptor): objects without ` &&
-                  `package, sources without TADIR entry and locks are found by name.`.
+        lv_what = `Names of the project's objects, to find them outside the package tree (objects without ` &&
+                  `package, sources without TADIR entry, locks in other requests). Empty (usual): the names of ` &&
+                  `all objects in the registered repositories (abapGit file list), read again every round. ` &&
+                  `Patterns (e.g. ZPRC*) only to override.`.
       WHEN 'P_BASIS'.
         lv_what = `Basis steps, usually done by the role administration: creates or extends the role with the ` &&
                   `technical catalog(s) and the SU24 authorizations, generates the profile, assigns the role ` &&
@@ -1548,6 +1547,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " steps repeat in rounds while there is progress; a new installation of four repositories needs
     " 8 rounds before the object checks run - the round limit is only a safety net
     DATA(lv_rounds) = COND i( WHEN p_test = abap_true THEN 1 ELSE 16 ).
+    DATA(lv_derive_names) = xsdbool( s_pref[] IS INITIAL AND p_depl = abap_false ).
     DATA(lv_round) = 0.
 
     resolve_packages( ).
@@ -1561,6 +1561,11 @@ CLASS lcl_kit IMPLEMENTATION.
           APPEND ls_done TO lt_history.
         ENDLOOP.
         CLEAR mt_issues.
+      ENDIF.
+      " the project's object names (checks outside the package tree): from the repositories, every
+      " round - a repository registered in the previous round counts from now on
+      IF lv_derive_names = abap_true.
+        derive_object_names( ).
       ENDIF.
 
       IF p_uninst = abap_true.
@@ -1887,9 +1892,14 @@ CLASS lcl_kit IMPLEMENTATION.
                                lv_su24_text ) TO lt_plan.
         CLEAR lv_app.
       ELSE.
-        APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_JOB' object = ls_desc-object obj_name = ls_desc-obj_name
+        " a job catalog, or a service binding without launchpad app (SU24 only)
+        APPEND VALUE #( prio = -1 kind = 'Plan'
+                        category = COND #( WHEN ls_desc-object = 'SAJC' THEN 'PLAN_JOB' ELSE 'PLAN_APP' )
+                        object = ls_desc-object obj_name = ls_desc-obj_name
                         status = COND #( WHEN lv_su24_ok = abap_true THEN c_ok ELSE c_hint )
-                        info = |Job catalog { ls_desc-obj_name }: { lv_su24_text }| ) TO lt_plan.
+                        info = |{ COND string( WHEN ls_desc-object = 'SAJC' THEN `Job catalog`
+                                               ELSE `Service binding (no launchpad app)` ) } | &&
+                               |{ ls_desc-obj_name }: { lv_su24_text }| ) TO lt_plan.
       ENDIF.
       CLEAR lv_su24.
     ENDLOOP.
@@ -2053,7 +2063,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD select_tadir.
-    " Object set = packages OR name patterns
+    " Object set = packages OR object names of the repositories (S_PREF)
     IF mr_packages IS NOT INITIAL.
       SELECT object, obj_name, devclass FROM tadir
         WHERE pgmid = 'R3TR' AND object = @i_object AND devclass IN @mr_packages AND delflag = @space
@@ -2145,7 +2155,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD table_names.
-    " names in a source table that match the name patterns
+    " names in a source table that are object names of the project (S_PREF)
     CHECK s_pref[] IS NOT INITIAL.
     DATA(lv_fields) = |DISTINCT { i_field }|.
     DATA(lv_where)  = |{ i_field } IN @s_pref{ i_extra }|.
@@ -4033,7 +4043,25 @@ CLASS lcl_kit IMPLEMENTATION.
   METHOD expected_packages.
     " package structure below the root from the installation descriptor (parent ROOT = P_ALL);
     " translations of the descriptions come with the repositories or the translation tool - the
-    " kit writes no texts directly
+    " kit writes no texts directly. Derived first (parents before children): the package of every
+    " repository (abapGit needs it to register the repository) and the packages for manual content
+    " (in no repository) - the descriptor lists them only to give another parent or text. Its
+    " "packages" then only need what abapGit cannot create right: a package with another ABAP
+    " language version than its parent (abapGit takes the parent's), e.g. Standard ABAP below ABAP Cloud
+    LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL.
+      CHECK NOT line_exists( lcl_descriptor=>gs-packages[ name = ls_repo-package ] ).
+      APPEND VALUE #( devclass = ls_repo-package parentcl = p_all
+                      text_en  = |{ ls_repo-name } ({ p_all })| ) TO rt.
+    ENDLOOP.
+    IF p_man IS NOT INITIAL AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_man ) ] ).
+      APPEND VALUE #( devclass = p_man parentcl = p_all
+                      text_en  = 'Content installed manually (not in a repository)' ) TO rt.
+    ENDIF.
+    IF p_mannac IS NOT INITIAL AND p_mannac <> p_man
+       AND NOT line_exists( lcl_descriptor=>gs-packages[ name = CONV string( p_mannac ) ] ).
+      APPEND VALUE #( devclass = p_mannac parentcl = COND #( WHEN p_man IS NOT INITIAL THEN p_man ELSE p_all )
+                      text_en  = 'Content installed manually - Standard ABAP' ) TO rt.
+    ENDIF.
     LOOP AT lcl_descriptor=>gs-packages INTO DATA(ls_package) WHERE name IS NOT INITIAL AND parent IS NOT INITIAL.
       APPEND VALUE #( devclass = ls_package-name
                       parentcl = COND #( WHEN ls_package-parent = `ROOT` THEN p_all ELSE CONV devclass( ls_package-parent ) )
@@ -4489,6 +4517,21 @@ CLASS lcl_kit IMPLEMENTATION.
     ELSE.
       r = |ERROR: { last_message( ) }|.
     ENDIF.
+  ENDMETHOD.
+
+
+  METHOD derive_object_names.
+    " exact names instead of patterns: every object the repositories deliver (installed or not yet),
+    " so the checks also find them outside the package tree - without a list in the descriptor
+    DATA lt_names TYPE string_table.
+    DATA(lv_pool) = git_pool( ).
+    CHECK lv_pool IS NOT INITIAL.
+    git_credentials( IMPORTING e_user = DATA(lv_user) e_token = DATA(lv_token) ).
+    LOOP AT repo_catalog( ) INTO DATA(ls_repo).
+      CHECK repo_registered( ls_repo-package ) = abap_true.
+      PERFORM repo_object_names IN PROGRAM (lv_pool) USING ls_repo-package lv_user lv_token CHANGING lt_names.
+    ENDLOOP.
+    s_pref[] = VALUE #( FOR lv_name IN lt_names ( sign = 'I' option = 'EQ' low = lv_name ) ).
   ENDMETHOD.
 
 
@@ -5048,6 +5091,35 @@ CLASS lcl_kit IMPLEMENTATION.
       ( `    CATCH zcx_abapgit_exception INTO lx_error.` )
       ( `      cv_error = lx_error->get_text( ).` )
       ( `  ENDTRY.` )
+      ( `ENDFORM.` )
+      " names of the objects in the remote repository (file name = object name, '#' for '/')
+      ( `FORM repo_object_names USING iv_package TYPE devclass iv_user TYPE string iv_token TYPE string` )
+      ( `                       CHANGING ct_names TYPE string_table.` )
+      ( `  DATA li_repo  TYPE REF TO zif_abapgit_repo.` )
+      ( `  DATA lv_error TYPE string.` )
+      ( `  DATA lv_name  TYPE string.` )
+      ( `  DATA lv_rest  TYPE string.` )
+      ( `  PERFORM get_repo USING iv_package iv_user iv_token CHANGING li_repo lv_error.` )
+      ( `  IF li_repo IS NOT BOUND.` )
+      ( `    RETURN.` )
+      ( `  ENDIF.` )
+      ( `  TRY.` )
+      ( `      DATA(lt_files) = li_repo->get_files_remote( ).` )
+      ( `    CATCH zcx_abapgit_exception.` )
+      ( `      RETURN.` )
+      ( `  ENDTRY.` )
+      ( `  LOOP AT lt_files ASSIGNING FIELD-SYMBOL(<ls_file>) WHERE filename CP '*.*'.` )
+      ( `    SPLIT <ls_file>-filename AT '.' INTO lv_name lv_rest.` )
+      ( `    IF lv_name IS INITIAL OR lv_name = 'package'.` )
+      ( `      CONTINUE.` )
+      ( `    ENDIF.` )
+      ( `    TRANSLATE lv_name USING '#/'.` )
+      ( `    lv_name = to_upper( lv_name ).` )
+      ( `    READ TABLE ct_names TRANSPORTING NO FIELDS WITH KEY table_line = lv_name.` )
+      ( `    IF sy-subrc <> 0.` )
+      ( `      APPEND lv_name TO ct_names.` )
+      ( `    ENDIF.` )
+      ( `  ENDLOOP.` )
       ( `ENDFORM.` )
       ( `FORM repo_delete USING iv_package TYPE devclass CHANGING cv_error TYPE string.` )
       ( `  DATA li_repo  TYPE REF TO zif_abapgit_repo.` )

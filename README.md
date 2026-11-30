@@ -69,15 +69,18 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
 2. **Write the installation descriptor** `installer/installation-descriptor.json` in the entry repository, branch
    `main` – see [Contract 1](#contract-1-installation-descriptor) and the
    [ABAP-PRC descriptor](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json):
-   - `rootPackage`, `packages` with parent and `languageVersion` (`abapCloud` / `standardAbap`) – the kit creates
-     missing packages with the right ABAP language version before the pull. New packages take software
+   - `rootPackage`; the kit creates the package of every repository and the packages for manual content below
+     it. `packages` (parent and `languageVersion` `abapCloud` / `standardAbap`) lists only packages whose ABAP
+     language version differs from their parent – abapGit would create them with the parent's version (ABAP-PRC:
+     the `_NAC` packages with Standard ABAP below ABAP Cloud). The kit creates them before the pull. New packages take software
      component and transport layer from the root package (Standard ABAP: `HOME` if the root's component allows
      ABAP Cloud only). Optional `templates` (one package per language version) override that.
    - `manualContent`: packages for what the kit creates outside any repository (launchpad catalogs and apps,
      service groups). For a GitHub project they must lie outside the repository packages – otherwise abapGit
      would try to delete them on every pull.
    - `repositories` in installation order with `optional` and `dependsOn`; `launchpad` catalogs (and optionally
-     role and business catalog for the Basis steps); `objectPatterns` for the repair checks.
+     role and business catalog for the Basis steps). No name patterns: the kit takes the project's object
+     names from the file lists of the repositories.
 3. **Add deployment descriptors** for what abapGit cannot deliver – see
    [Contract 2](#contract-2-deployment-descriptors). Example: the run app of ABAP-PRC, service binding
    `ZUI_PRC_RUN_O4`, with class
@@ -108,7 +111,9 @@ The kit never asks for or stores GitHub credentials. Public repositories need no
 
 A file `installer/installation-descriptor.json` in the project's entry repository (branch `main`): root package,
 packages for manual content, package structure with the ABAP language version of every package, repositories in
-installation order (required or optional), launchpad catalogs, object name patterns, optional template packages.
+installation order (required or optional), launchpad catalogs, optional template packages. Packages that are
+repository packages or packages for manual content need not be listed; `packages` is only needed for a package
+with another ABAP language version than its parent (abapGit creates subpackages with the parent's version).
 Example:
 [ABAP-PRC](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json).
 
