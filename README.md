@@ -14,6 +14,91 @@ follows the two contracts below.
 | [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) | The installer: one report, no DDIC objects, no text pool. Paste it into `$TMP` and run it. Not an abapGit object, so an uninstall never deletes it. |
 | [`src/`](src/) | The deployment descriptor contract (package `ZAIK`): enhancement spot `ZAIK_DEPLOYMENT_DESCRIPTORS` with one BAdI per object type. The installer installs it itself before the first project repository. |
 
+## Install the kit
+
+Requirements: an on-premise or private cloud ABAP system (tested on S/4HANA 2023 and 2025) with the [abapGit developer version](https://docs.abapgit.org/user-guide/getting-started/install.html)
+(report `ZABAPGIT`, the kit calls its API).
+
+1. SE38 (or ADT): create report `ZAIK_INSTALL_AND_REPAIR` in `$TMP`.
+2. Paste [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap), activate.
+3. Run it. Every field has F1 help. Nothing else is needed: the kit creates the contract package `ZAIK` (this
+   repository's `src/`) itself before the first project repository.
+
+To update the kit, paste the new version over the old one.
+
+## Use it – example ABAP Processing Center
+
+1. Start `ZAIK_INSTALL_AND_REPAIR`.
+2. **Entry repository (GitHub):** `https://github.com/brandeis-consulting/abap-prc` (the default). The kit reads
+   the installation descriptor from there.
+3. **Record changes in request:** a workbench request. Packages, pulls, activation, launchpad content and SU24
+   values all go into it, so a transport landscape gets the same state.
+4. Mode **Install, update or repair**, **Test run only** checked, F8. The result list shows every step: what it
+   would do, whether it is critical, reversible and transported (column EXPLAIN).
+5. Uncheck **Test run only**, F8 again. Choose the repositories (optional ones like the demos) and the steps.
+   Critical steps need an explicit selection.
+6. The summary row at the top shows the verdict: green = nothing open, yellow = steps open or a warning, red = errors.
+
+Uninstall works the same way (mode **Uninstall**). Authorization objects that a role still uses stay (warning
+`UNINST_AUTH_KEPT`); everything else of the repositories goes, the package `ZAIK` and the kit stay.
+
+### Without dialog (job, tests)
+
+```abap
+SUBMIT zaik_install_and_repair
+  WITH p_inst   = abap_true      " or p_uninst
+  WITH p_trkorr = 'A4HK900123'
+  WITH p_test   = abap_false
+  WITH p_safe   = abap_true      " run the safe steps
+  WITH s_go     = ...            " critical categories to run, patterns like UNINST_* allowed
+  WITH s_repo   = ...            " optional repositories by name, e.g. DEMOS
+  WITH p_nodisp = abap_true
+  AND RETURN.
+IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
+```
+
+## Use it for your own project
+
+1. **Split the project into repositories** below one root package, each repository with its own package
+   (ABAP-PRC: Tools, Core, Demos, Tests below `ZABAP_PROCESSING_CENTER_ALL`).
+2. **Write the installation descriptor** `installer/installation-descriptor.json` in the entry repository, branch
+   `main` – see [Contract 1](#contract-1-installation-descriptor) and the
+   [ABAP-PRC descriptor](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json):
+   - `rootPackage`, `packages` with parent and `languageVersion` (`abapCloud` / `standardAbap`) – the kit creates
+     missing packages with the right ABAP language version before the pull.
+   - `templates`: one package per language version whose attributes (software component, transport layer) new
+     packages copy.
+   - `manualContent`: packages for what the kit creates outside any repository (launchpad catalogs and apps,
+     service groups). For a GitHub project they must lie outside the repository packages – otherwise abapGit
+     would try to delete them on every pull.
+   - `repositories` in installation order with `optional` and `dependsOn`; `launchpad` catalogs (and optionally
+     role and business catalog for the Basis steps); `objectPatterns` for the repair checks.
+3. **Add deployment descriptors** for what abapGit cannot deliver – see
+   [Contract 2](#contract-2-deployment-descriptors). Example: the run app of ABAP-PRC, service binding
+   `ZUI_PRC_RUN_O4`, with class
+   [`ZCL_PRC_DEPL_APP_RUN`](https://github.com/brandeis-consulting/abap-prc/blob/main/src/zabap_prc_ac/zabap_prc_run_app/zcl_prc_depl_app_run.clas.abap)
+   and its BAdI implementation `ZPRC_DEPL_APP_RUN` (filter `SERVICE_BINDING = 'ZUI_PRC_RUN_O4'`): launchpad app
+   (catalog, semantic object, action, UI5 app, BSP, tile texts per language) and the SU24 values of the service
+   group. The kit creates them after the pull and deletes them on uninstall. Job catalogs work the same way with
+   `ZAIK_APP_JOB_DEPLOYMENT`
+   ([example](https://github.com/brandeis-consulting/abap-prc/blob/main/src/zabap_prc_ac/zabap_prc_cleanup_job/zcl_prc_depl_job_cleanup.clas.abap)).
+   Your repository then depends on this repository's package `ZAIK` (the kit installs it first).
+4. **Run the kit** with your entry repository as **Entry repository (GitHub)**. Without a published descriptor you
+   can pass it as JSON (`SUBMIT ... WITH p_desc = ...`).
+5. **Single apps without Git:** mode **Deploy one app** creates launchpad app and SU24 values of one service
+   binding from its deployment descriptor – useful while developing a new app.
+
+## Private repositories
+
+The kit never asks for or stores GitHub credentials. Public repositories need no login. For a private repository:
+
+- Run the kit in dialog (SE38), not as a job. When GitHub refuses access, abapGit shows its own login popup; enter
+  a GitHub user and a personal access token with read access there. The kit does not see them. *Not tested yet.*
+- If that does not work, register the repository once in abapGit with login (package as in the descriptor), then
+  run the kit again.
+- The installation descriptor of a private entry repository cannot be read via `raw.githubusercontent.com`; the
+  kit then reads it through abapGit, or you pass it with `p_desc`.
+
 ## Contract 1: installation descriptor
 
 A file `installer/installation-descriptor.json` in the project's entry repository (branch `main`): root package,
