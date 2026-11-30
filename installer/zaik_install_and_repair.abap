@@ -33,13 +33,14 @@
 *& deployment descriptor - no Git, the installation descriptor only
 *& gives defaults and catalog titles if readable). Visible settings:
 *& entry repository, root package (or service binding and package for
-*& launchpad content), request, test run. "Show advanced settings"
-*& shows all other settings; F1 on every field explains what happens.
+*& launchpad content), repositories, request, test run, P_FORCE. All
+*& other settings are not on the screen (SUBMIT only, values from the
+*& descriptor); F1 on every field explains what happens.
 *&
-*& Flow: the kit always checks everything (read only). Dialog: popup
-*& "which repositories" (required ones always included), check, then
-*& in a real run a popup "which steps" - SAFE steps preselected,
-*& CRITICAL steps never. SUBMIT/background: S_REPO (repository names,
+*& Flow: the kit always checks everything (read only). Dialog: the
+*& repositories are check boxes (required ones always included), a real
+*& run executes the SAFE steps, CRITICAL ones only with P_FORCE or a
+*& click on the row. SUBMIT/background: S_REPO (repository names,
 *& empty = required ones; uninstall: all), P_SAFE (execute SAFE steps),
 *& S_GO (CRITICAL categories with an explicit go). Detection and repair
 *& repeat in rounds (up to 16) while there is progress, so one run
@@ -239,60 +240,23 @@ DATA gv_load     TYPE abap_bool.      " descriptor requested on the screen ("Loa
 
 " Single source: all labels are set in INITIALIZATION (no text pool, no
 " DDIC objects needed), so the report can be copied into any system.
-" MODIF ID URL: install mode or advanced; ADV: advanced settings only
-SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE t_b01.
+" Order on the screen: project (entry repository, Load, repositories), mode, execution.
+" MODIF ID PRJ: install and uninstall only; DEP: deploy mode only; RUN: not in deploy mode
+SELECTION-SCREEN BEGIN OF BLOCK b0 WITH FRAME TITLE t_b00.
   SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_inst RADIOBUTTON GROUP mode DEFAULT 'X' USER-COMMAND mode.
-    SELECTION-SCREEN COMMENT 3(60) t_inst FOR FIELD p_inst.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_uninst RADIOBUTTON GROUP mode.
-    SELECTION-SCREEN COMMENT 3(60) t_uninst FOR FIELD p_uninst.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_depl RADIOBUTTON GROUP mode.
-    SELECTION-SCREEN COMMENT 3(60) t_depl FOR FIELD p_depl.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b1.
-
-SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
-  " MODIF ID DEP: deploy mode only; ALL: not in deploy mode
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_srvb FOR FIELD p_srvb MODIF ID dep.
-    PARAMETERS p_srvb TYPE c LENGTH 40 MODIF ID dep.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_url FOR FIELD p_url MODIF ID url.
-    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 38 LOWER CASE MODIF ID url
+    SELECTION-SCREEN COMMENT 1(31) t_url FOR FIELD p_url MODIF ID prj.
+    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 38 LOWER CASE MODIF ID prj
                      DEFAULT 'https://github.com/brandeis-consulting/abap-prc'.
     " reads the installation descriptor of the entry repository again (repositories, defaults)
-    SELECTION-SCREEN PUSHBUTTON 73(10) b_load USER-COMMAND load MODIF ID url.
+    SELECTION-SCREEN PUSHBUTTON 73(10) b_load USER-COMMAND load MODIF ID prj.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_all FOR FIELD p_all MODIF ID all.
-    PARAMETERS p_all TYPE devclass MODIF ID all.
+    SELECTION-SCREEN COMMENT 1(31) t_all FOR FIELD p_all MODIF ID prj.
+    PARAMETERS p_all TYPE devclass MODIF ID prj.
   SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_trkorr FOR FIELD p_trkorr.
-    PARAMETERS p_trkorr TYPE trkorr.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_test AS CHECKBOX DEFAULT abap_true.
-    SELECTION-SCREEN COMMENT 3(60) t_test FOR FIELD p_test.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_force AS CHECKBOX DEFAULT abap_false.
-    SELECTION-SCREEN COMMENT 3(70) t_force FOR FIELD p_force.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_adv AS CHECKBOX DEFAULT abap_false USER-COMMAND adv.
-    SELECTION-SCREEN COMMENT 3(60) t_adv FOR FIELD p_adv.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b2.
-
-" repositories of the installation descriptor, one check box each (labels and visibility from the
-" descriptor of P_URL; in install mode the required ones are always set). Without dialog: S_REPO
-SELECTION-SCREEN BEGIN OF BLOCK b7 WITH FRAME TITLE t_b07.
+  " repositories of the installation descriptor, one check box each - only after Load or Enter
+  " (labels and visibility from the descriptor of P_URL; in install mode the required ones are
+  " always set). Without dialog: S_REPO
   SELECTION-SCREEN BEGIN OF LINE.
     PARAMETERS p_r1 AS CHECKBOX.
     SELECTION-SCREEN COMMENT 3(75) t_r1 FOR FIELD p_r1.
@@ -325,105 +289,76 @@ SELECTION-SCREEN BEGIN OF BLOCK b7 WITH FRAME TITLE t_b07.
     PARAMETERS p_r8 AS CHECKBOX.
     SELECTION-SCREEN COMMENT 3(75) t_r8 FOR FIELD p_r8.
   SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b7.
+SELECTION-SCREEN END OF BLOCK b0.
 
-" advanced: repositories and execution without dialog (SUBMIT, background)
-SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE t_b03.
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE t_b01.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_repo FOR FIELD s_repo MODIF ID adv.
-    SELECT-OPTIONS s_repo FOR gv_repo NO INTERVALS LOWER CASE MODIF ID adv.
+    PARAMETERS p_inst RADIOBUTTON GROUP mode DEFAULT 'X' USER-COMMAND mode.
+    SELECTION-SCREEN COMMENT 3(60) t_inst FOR FIELD p_inst.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_safe AS CHECKBOX DEFAULT abap_false MODIF ID adv.
-    SELECTION-SCREEN COMMENT 3(60) t_safe FOR FIELD p_safe MODIF ID adv.
+    PARAMETERS p_uninst RADIOBUTTON GROUP mode.
+    SELECTION-SCREEN COMMENT 3(60) t_uninst FOR FIELD p_uninst.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_sgo FOR FIELD s_go MODIF ID adv.
-    SELECT-OPTIONS s_go FOR gv_category NO INTERVALS MODIF ID adv.
+    PARAMETERS p_depl RADIOBUTTON GROUP mode.
+    SELECTION-SCREEN COMMENT 3(60) t_depl FOR FIELD p_depl.
   SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_nodisp AS CHECKBOX DEFAULT abap_false MODIF ID adv.
-    SELECTION-SCREEN COMMENT 3(60) t_nodisp FOR FIELD p_nodisp MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b3.
+SELECTION-SCREEN END OF BLOCK b1.
 
-" advanced: packages and object set (defaults from the installation descriptor)
-SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE t_b04.
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_tplac FOR FIELD p_tplac MODIF ID adv.
-    PARAMETERS p_tplac TYPE devclass MODIF ID adv.
+    SELECTION-SCREEN COMMENT 1(31) t_srvb FOR FIELD p_srvb MODIF ID dep.
+    PARAMETERS p_srvb TYPE c LENGTH 40 MODIF ID dep.
+  SELECTION-SCREEN END OF LINE.
+  " deploy mode: the package for the launchpad content (otherwise from the installation descriptor)
+  SELECTION-SCREEN BEGIN OF LINE.
+    SELECTION-SCREEN COMMENT 1(31) t_mannac FOR FIELD p_mannac MODIF ID dep.
+    PARAMETERS p_mannac TYPE devclass MODIF ID dep.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_tplnac FOR FIELD p_tplnac MODIF ID adv.
-    PARAMETERS p_tplnac TYPE devclass MODIF ID adv.
+    SELECTION-SCREEN COMMENT 1(31) t_trkorr FOR FIELD p_trkorr.
+    PARAMETERS p_trkorr TYPE trkorr.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_man FOR FIELD p_man MODIF ID adv.
-    PARAMETERS p_man TYPE devclass MODIF ID adv.
+    PARAMETERS p_test AS CHECKBOX DEFAULT abap_true.
+    SELECTION-SCREEN COMMENT 3(60) t_test FOR FIELD p_test.
   SELECTION-SCREEN END OF LINE.
+  " deploy mode has no critical steps: nothing to force there
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_mannac FOR FIELD p_mannac MODIF ID adv.
-    PARAMETERS p_mannac TYPE devclass MODIF ID adv.
+    PARAMETERS p_force AS CHECKBOX DEFAULT abap_false MODIF ID run.
+    SELECTION-SCREEN COMMENT 3(70) t_force FOR FIELD p_force MODIF ID run.
   SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_root FOR FIELD s_root MODIF ID adv.
-    SELECT-OPTIONS s_root FOR tdevc-devclass NO INTERVALS MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_pref FOR FIELD s_pref MODIF ID adv.
-    SELECT-OPTIONS s_pref FOR tadir-obj_name NO INTERVALS MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_aikpar FOR FIELD p_aikpar MODIF ID adv.
-    PARAMETERS p_aikpar TYPE devclass MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b4.
+SELECTION-SCREEN END OF BLOCK b2.
 
-" advanced: Basis steps (optional, usually the role administration does them). In dialog the kit
-" asks at the start; in background P_BASIS decides
-SELECTION-SCREEN BEGIN OF BLOCK b5 WITH FRAME TITLE t_b05.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_basis AS CHECKBOX DEFAULT abap_false MODIF ID adv.   " BASIS_ROLE, BASIS_USER, BASIS_BCAT
-    SELECTION-SCREEN COMMENT 3(70) t_basis FOR FIELD p_basis MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_user FOR FIELD p_user MODIF ID adv.
-    PARAMETERS p_user TYPE xubname DEFAULT sy-uname MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_role FOR FIELD p_role MODIF ID adv.
-    PARAMETERS p_role TYPE agr_name MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  " business catalog (proposal of the descriptor; empty = none): local in this client only
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_bcat FOR FIELD p_bcat MODIF ID adv.
-    PARAMETERS p_bcat TYPE c LENGTH 35 MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_rltrk FOR FIELD p_rltrk MODIF ID adv.
-    PARAMETERS p_rltrk TYPE trkorr MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b5.
-
-" advanced: values of single repairs and the worklist tool
-SELECTION-SCREEN BEGIN OF BLOCK b6 WITH FRAME TITLE t_b06.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_target FOR FIELD p_target MODIF ID adv.
-    PARAMETERS p_target TYPE devclass MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_langv FOR FIELD p_langv MODIF ID adv.
-    PARAMETERS p_langv TYPE c LENGTH 1 DEFAULT '5' MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_wl AS CHECKBOX DEFAULT abap_false MODIF ID adv.   " TO_WORKLIST
-    SELECTION-SCREEN COMMENT 3(60) t_wl FOR FIELD p_wl MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_verify AS CHECKBOX DEFAULT abap_true MODIF ID adv.   " VERIFY_UNIT, VERIFY_ATC
-    SELECTION-SCREEN COMMENT 3(60) t_verify FOR FIELD p_verify MODIF ID adv.
-  SELECTION-SCREEN END OF LINE.
-SELECTION-SCREEN END OF BLOCK b6.
+" Not on the screen - SUBMIT and jobs only (the dialog takes the values of the installation
+" descriptor; P_FORCE is the go for critical steps). F1 texts: method SHOW_HELP and the header.
+" repositories by name (dialog: check boxes); SAFE steps without asking; go for CRITICAL categories;
+" no list and no popups
+SELECT-OPTIONS s_repo FOR gv_repo NO INTERVALS LOWER CASE NO-DISPLAY.
+PARAMETERS p_safe TYPE abap_bool NO-DISPLAY.
+SELECT-OPTIONS s_go FOR gv_category NO INTERVALS NO-DISPLAY.
+PARAMETERS p_nodisp TYPE abap_bool NO-DISPLAY.
+" packages and object set (defaults from the installation descriptor)
+PARAMETERS p_tplac TYPE devclass NO-DISPLAY.
+PARAMETERS p_tplnac TYPE devclass NO-DISPLAY.
+PARAMETERS p_man TYPE devclass NO-DISPLAY.
+SELECT-OPTIONS s_root FOR tdevc-devclass NO INTERVALS NO-DISPLAY.
+SELECT-OPTIONS s_pref FOR tadir-obj_name NO INTERVALS NO-DISPLAY.
+PARAMETERS p_aikpar TYPE devclass NO-DISPLAY.
+" Basis steps (optional, usually the role administration does them): BASIS_ROLE, BASIS_USER, BASIS_BCAT;
+" business catalog: proposal of the descriptor, empty = none, local in this client only
+PARAMETERS p_basis TYPE abap_bool NO-DISPLAY.
+PARAMETERS p_user TYPE xubname DEFAULT sy-uname NO-DISPLAY.
+PARAMETERS p_role TYPE agr_name NO-DISPLAY.
+PARAMETERS p_bcat TYPE c LENGTH 35 NO-DISPLAY.
+PARAMETERS p_rltrk TYPE trkorr NO-DISPLAY.
+" values of single repairs, the worklist tool (TO_WORKLIST) and the check after the installation
+" (VERIFY_UNIT, VERIFY_ATC)
+PARAMETERS p_target TYPE devclass NO-DISPLAY.
+PARAMETERS p_langv TYPE c LENGTH 1 DEFAULT '5' NO-DISPLAY.
+PARAMETERS p_wl TYPE abap_bool NO-DISPLAY.
+PARAMETERS p_verify TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 
 " installation descriptor as JSON instead of reading it from GitHub (SUBMIT only: tests, projects
 " without a descriptor on GitHub)
@@ -1158,44 +1093,21 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD set_texts.
     " labels say what happens when the field is set (F1 explains the details)
+    " fields without a label are not on the screen (SUBMIT only, F1 text in SHOW_HELP)
+    t_b00    = 'Project'.
+    t_url    = 'Entry repository (GitHub)'.
+    b_load   = '@42@Load'.
+    t_all    = 'Root package (all below)'.
     t_b01    = 'Mode'.
     t_inst   = 'Install, update or repair'.
     t_uninst = 'Uninstall (deletes objects and data)'.
     t_depl   = 'Deploy one app (launchpad, SU24) of a service binding'.
-    t_b02    = 'Installation'.
+    t_b02    = 'Execution'.
     t_srvb   = 'Service binding'.
-    t_url    = 'Entry repository (GitHub)'.
-    b_load   = '@42@Load'.
-    t_all    = 'Root package (all below)'.
+    t_mannac = 'Package for launchpad content'.
     t_trkorr = 'Record changes in request'.
     t_test   = 'Test run only (nothing is changed)'.
     t_force  = 'Do everything needed, incl. CRITICAL steps (no questions)'.
-    t_adv    = 'Show advanced settings'.
-    t_b07    = 'Repositories'.
-    t_b03    = 'Advanced: repositories and execution without dialog'.
-    t_repo   = 'Repositories (empty = required)'.
-    t_safe   = 'Execute SAFE steps without asking'.
-    t_sgo    = 'Go for CRITICAL categories'.
-    t_nodisp = 'No list and no popups (log only)'.
-    t_b04    = 'Advanced: packages and object set'.
-    t_tplac  = 'Template ABAP Cloud (optional)'.
-    t_tplnac = 'Template Std. ABAP (optional)'.
-    t_man    = 'Manual content (ABAP Cloud)'.
-    t_mannac = 'Manual content (Standard ABAP)'.
-    t_root   = 'Packages (incl. subpackages)'.
-    t_pref   = 'Object names (empty = repos)'.
-    t_aikpar = 'Parent of kit contract ZAIK'.
-    t_b05    = 'Advanced: Basis steps (otherwise role administration)'.
-    t_basis  = 'Create role, business catalog (local), assign role to user'.
-    t_user   = 'User (role, authorization check)'.
-    t_role   = 'Role (PFCG)'.
-    t_bcat   = 'Business catalog (local)'.
-    t_rltrk  = 'Record role in request'.
-    t_b06    = 'Advanced: single repairs and tool'.
-    t_target = 'Move objects w/o package to'.
-    t_langv  = 'Set language version ''-'' to'.
-    t_wl     = 'Tool: put CDS/RAP objects into the worklist'.
-    t_verify = 'Run unit tests and ATC after the installation'.
   ENDMETHOD.
 
 
@@ -1269,14 +1181,11 @@ CLASS lcl_kit IMPLEMENTATION.
     IF lt_repos IS NOT INITIAL.
       gv_repo_key = lv_repo_key.
     ENDIF.
-    " only the fields of the chosen mode; the rest with "Show advanced settings"
-    " deploy mode: service binding and the package for launchpad content instead of the root package
+    " only the fields of the chosen mode. Deploy mode: service binding and the package for launchpad
+    " content instead of the project, no P_FORCE (no critical steps)
     LOOP AT SCREEN INTO DATA(ls_screen).
-      DATA(lv_deploy_field) = xsdbool( p_depl = abap_true AND ( ls_screen-name = 'P_MANNAC' OR ls_screen-name = 'T_MANNAC' ) ).
-      IF ( ls_screen-group1 = 'ADV' AND p_adv = abap_false AND lv_deploy_field = abap_false )
-         OR ( ls_screen-group1 = 'URL' AND p_inst = abap_false AND p_adv = abap_false )
-         OR ( ls_screen-group1 = 'DEP' AND p_depl = abap_false )
-         OR ( ls_screen-group1 = 'ALL' AND p_depl = abap_true ).
+      IF ( ( ls_screen-group1 = 'PRJ' OR ls_screen-group1 = 'RUN' ) AND p_depl = abap_true )
+         OR ( ls_screen-group1 = 'DEP' AND p_depl = abap_false ).
         ls_screen-active = 0.
         MODIFY SCREEN FROM ls_screen.
       ENDIF.
@@ -1336,9 +1245,9 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'P_INST'.
         lv_what = `Checks the installation against the installation descriptor and the GitHub repositories, then ` &&
                   `installs what is missing, updates what differs (pull) and repairs what partial pulls left ` &&
-                  `behind. An installation is a repair of an empty system. In dialog a popup asks which ` &&
-                  `repositories; in a real run a second popup asks which steps to execute.`.
-        lv_critical = `The mode itself no. CRITICAL steps (column RISK) run only when you select them explicitly.`.
+                  `behind. An installation is a repair of an empty system. The repositories are the check ` &&
+                  `boxes above (after Load); a real run executes the SAFE steps.`.
+        lv_critical = `The mode itself no. CRITICAL steps (column RISK) run only with P_FORCE or a click on the row.`.
         lv_reversible = `Per step - column EXPLAIN of the result list.`.
         lv_transport = `Every change is recorded in the request (field "Record changes in request").`.
       WHEN 'P_UNINST'.
@@ -1346,7 +1255,7 @@ CLASS lcl_kit IMPLEMENTATION.
                   `objects including table data (abapGit purge), the empty packages and the abapGit ` &&
                   `registration. The deployment descriptors are read before anything is deleted. The empty root ` &&
                   `package stays.`.
-        lv_critical = `Yes: every uninstall step is CRITICAL and runs only when you select it.`.
+        lv_critical = `Yes: every uninstall step is CRITICAL and runs only with P_FORCE or a click on the row.`.
         lv_reversible = `Only by a new installation (table data is lost).`.
         lv_transport = `The deletions are recorded in the request - a transport deletes them in the follow-on ` &&
                        `systems as well. The abapGit registration is local.`.
@@ -1379,19 +1288,17 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_transport = `Yes - this is the request that is transported.`.
       WHEN 'P_TEST'.
         lv_what = `Test run: the kit checks everything and shows for every step what it would do (status ` &&
-                  `TESTED). Nothing is changed. Without the check mark the real run starts: in dialog you choose ` &&
-                  `the steps in a popup.`.
-      WHEN 'P_ADV'.
-        lv_what = `Shows all other settings with their defaults from the installation descriptor.`.
+                  `TESTED). Nothing is changed. Without the check mark the real run executes the SAFE steps; ` &&
+                  `CRITICAL ones need P_FORCE or a click on the row.`.
       WHEN 'S_REPO'.
         lv_what = `Repositories (names from the installation descriptor) for runs without dialog (SUBMIT, ` &&
                   `background). Empty: install = the required repositories, uninstall = all. Required ` &&
                   `repositories and the repositories a selected one depends on are always included. In dialog ` &&
-                  `a popup asks instead.`.
+                  `the check boxes instead.`.
       WHEN 'P_SAFE'.
         lv_what = `Runs without dialog: executes all SAFE steps (official APIs, recorded in the request) in ` &&
                   `rounds until nothing is left - one run installs everything. Without it the kit only checks. ` &&
-                  `In dialog a popup asks instead.`.
+                  `In dialog the SAFE steps always run.`.
         lv_reversible = `Per step - column EXPLAIN.`.
         lv_transport = `Yes, in the request.`.
       WHEN 'S_GO'.
@@ -1438,7 +1345,7 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_what = `Basis steps, usually done by the role administration: creates or extends the role with the ` &&
                   `technical catalog(s) and the SU24 authorizations, generates the profile, assigns the role ` &&
                   `to the user and fills the business catalog (customizing of this client). Uninstall: deletes ` &&
-                  `the role if the kit created it. In dialog the kit asks at the start.`.
+                  `the role if the kit created it. SUBMIT only.`.
         lv_critical = `Changes authorizations of users.`.
         lv_reversible = `In PFCG/SU01 and the Launchpad Content Manager.`.
         lv_transport = `Role: in the customizing request for the role, if given. Business catalog: NOT ` &&
@@ -6697,8 +6604,6 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_trkorr.
   lcl_kit=>show_help( 'P_TRKORR' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_test.
   lcl_kit=>show_help( 'P_TEST' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_adv.
-  lcl_kit=>show_help( 'P_ADV' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_force.
   lcl_kit=>show_help( 'P_FORCE' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r1.
@@ -6717,47 +6622,8 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r7.
   lcl_kit=>show_help( 'P_REPOS' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r8.
   lcl_kit=>show_help( 'P_REPOS' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR s_repo-low.
-  lcl_kit=>show_help( 'S_REPO' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_safe.
-  lcl_kit=>show_help( 'P_SAFE' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR s_go-low.
-  lcl_kit=>show_help( 'S_GO' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_nodisp.
-  lcl_kit=>show_help( 'P_NODISP' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_tplac.
-  lcl_kit=>show_help( 'P_TPLAC' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_tplnac.
-  lcl_kit=>show_help( 'P_TPLNAC' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_man.
-  lcl_kit=>show_help( 'P_MAN' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_mannac.
   lcl_kit=>show_help( 'P_MANNAC' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR s_root-low.
-  lcl_kit=>show_help( 'S_ROOT' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_aikpar.
-  lcl_kit=>show_help( 'P_AIKPAR' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR s_pref-low.
-  lcl_kit=>show_help( 'S_PREF' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_basis.
-  lcl_kit=>show_help( 'P_BASIS' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_user.
-  lcl_kit=>show_help( 'P_USER' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_role.
-  lcl_kit=>show_help( 'P_ROLE' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_bcat.
-  lcl_kit=>show_help( 'P_BCAT' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_rltrk.
-  lcl_kit=>show_help( 'P_RLTRK' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_target.
-  lcl_kit=>show_help( 'P_TARGET' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_langv.
-  lcl_kit=>show_help( 'P_LANGV' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_wl.
-  lcl_kit=>show_help( 'P_WL' ).
-
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_verify.
-  lcl_kit=>show_help( 'P_VERIFY' ).
 
 START-OF-SELECTION.
   NEW lcl_kit( )->run( ).

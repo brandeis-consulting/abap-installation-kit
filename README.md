@@ -28,27 +28,37 @@ To update the kit, paste the new version over the old one.
 
 ## Use it – example ABAP Processing Center
 
+The screen has three blocks, top to bottom: **Project**, **Mode**, **Execution**. Nothing else – all other
+settings come from the installation descriptor (and can be passed with `SUBMIT`, see below).
+
 1. Start `ZAIK_INSTALL_AND_REPAIR`.
-2. **Entry repository (GitHub):** `https://github.com/brandeis-consulting/abap-prc` (the default). The kit reads
-   the installation descriptor from there.
-3. **Record changes in request:** a workbench request. Packages, pulls, activation, launchpad content and SU24
-   values all go into it, so a transport landscape gets the same state.
-4. **Repositories:** one check box per repository of the installation descriptor, read as soon as the entry
-   repository is entered (required ones are always installed; check optional ones like the demos).
-5. Mode **Install, update or repair**, **Test run only** checked, F8. The result list shows every step: what it
-   would do, whether it is critical, reversible and transported (column EXPLAIN).
+2. **Project – Entry repository (GitHub):** `https://github.com/brandeis-consulting/abap-prc` (the default),
+   then **Load** (or Enter). The kit reads the installation descriptor from there and shows one check box per
+   repository below it (required ones are always installed; check optional ones like the demos).
+3. **Mode:** **Install, update or repair**.
+4. **Execution – Record changes in request:** a workbench request. Packages, pulls, activation, launchpad content
+   and SU24 values all go into it, so a transport landscape gets the same state.
+5. **Test run only** checked, F8. The result list starts with a plan (repositories, catalogs, apps, job
+   catalogs) and shows every step: what it would do, whether it is critical, reversible and transported
+   (column EXPLAIN).
 6. Uncheck **Test run only** and check **Do everything needed** (P_FORCE), F8 again. No popups: the run executes
    all steps including the critical ones. Without P_FORCE it executes the safe steps only; critical ones stay
    open (GO NEEDED) and run with a click on the row.
 7. The summary row at the top shows the verdict: green = nothing open, yellow = steps open or a warning, red =
-   errors. After a real installation the kit runs the unit tests (risk level harmless) and ATC of every
-   repository (rows `VERIFY_UNIT`, `VERIFY_ATC`; switch off with P_VERIFY).
+   errors. After a real installation the kit runs the unit tests (risk level harmless) and ATC with the system
+   default check variant for every repository (rows `VERIFY_UNIT`, `VERIFY_ATC`; switch off with `p_verify`).
+   If the default variant does not exist, ATC is left out with a warning.
 
 Uninstall works the same way (mode **Uninstall**, all repositories checked by default). Authorization objects
 that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the package
 `ZAIK` and the kit stay.
 
+**Deploy one app** shows only service binding, package for launchpad content, request and test run.
+
 ### Without dialog (job, tests)
+
+All parameters – including the ones not on the screen (`s_repo`, `p_safe`, `s_go`, `p_nodisp`, `p_verify`,
+package and Basis settings) – work with `SUBMIT`. F1 texts: method `show_help` in the report.
 
 ```abap
 SUBMIT zaik_install_and_repair
