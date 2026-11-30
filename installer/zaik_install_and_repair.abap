@@ -2623,7 +2623,8 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       DATA(lv_shared) = abap_false.
       LOOP AT mt_descriptors INTO DATA(ls_other) WHERE devclass NOT IN lr_tree.
-        IF ls_other-descriptor-launchpad_app-catalog = ls_app-catalog.
+        " descriptors are read once per run: one of a repository uninstalled meanwhile does not count
+        IF ls_other-descriptor-launchpad_app-catalog = ls_app-catalog AND package_exists( ls_other-devclass ) = abap_true.
           lv_shared = abap_true.
           EXIT.
         ENDIF.
@@ -2631,6 +2632,14 @@ CLASS lcl_kit IMPLEMENTATION.
       CHECK lv_shared = abap_false.
       APPEND CORRESPONDING #( ls_catalog ) TO es_content-catalogs.
     ENDLOOP.
+    " uninstall of the whole installation: catalogs of the installation descriptor that are left
+    " (e.g. no app of the last repository pointed to them any more) go with the root tree
+    IF p_uninst = abap_true AND i_root = p_all.
+      LOOP AT lcl_descriptor=>gs-launchpad-catalogs INTO ls_catalog.
+        CHECK NOT line_exists( es_content-catalogs[ id = ls_catalog-id ] ).
+        APPEND CORRESPONDING #( ls_catalog ) TO es_content-catalogs.
+      ENDLOOP.
+    ENDIF.
   ENDMETHOD.
 
 
@@ -5404,6 +5413,7 @@ CLASS lcl_kit IMPLEMENTATION.
         ENDIF.
         CONTINUE.
       ENDIF.
+      DATA(lv_others_before) = lv_others.
       IF ls_repo-step <> lv_first_step.
         lv_others = abap_true.
       ELSEIF lv_others = abap_true.
@@ -5455,6 +5465,8 @@ CLASS lcl_kit IMPLEMENTATION.
                i_warn = abap_true
                i_info = |{ ls_repo-name }: { concat_lines_of( table = lt_auth_kept sep = `, ` ) } stay, used by | &&
                         |{ lv_auth_users } - the rest of the repository is gone| ).
+          " counts as uninstalled: the repository of the kit's findings table need not wait for it
+          lv_others = lv_others_before.
           CONTINUE.
         ENDIF.
         CLEAR lv_kept_delflag.
@@ -5483,9 +5495,28 @@ CLASS lcl_kit IMPLEMENTATION.
     CHECK package_exists( p_all ) = abap_true.
     DATA(lv_root_objects)  = lines( release_content( p_all ) ).
     DATA(lv_root_packages) = lines( subtree( p_all ) ) - 1.
+    " catalogs of the installation descriptor that are left go first (launchpad API, like UNINST_LP
+    " of a repository; with P_BASIS also the kit's role)
+    DATA(lv_root_launchpad) = lp_leftovers( p_all ).
+    IF lv_root_launchpad IS NOT INITIAL.
+      add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LP' i_object = 'DEVC' i_name = CONV #( p_all )
+           i_info = |Root tree: { lv_root_launchpad } - deleted before the rest|
+           i_action = 'Delete launchpad content (API)' ).
+      RETURN.
+    ENDIF.
     " authorization objects kept for roles (UNINST_AUTH_KEPT) stay with their packages
+    " (deletion flags still there: UNINST_OBJ once more, it removes them)
     auth_in_use( EXPORTING i_package = p_all IMPORTING et_objects = DATA(lt_root_kept) ).
+    DATA lr_root_tree TYPE RANGE OF devclass.
+    lr_root_tree = VALUE #( FOR lv_root_pkg IN subtree( p_all ) ( sign = 'I' option = 'EQ' low = lv_root_pkg ) ).
+    SELECT SINGLE @abap_true FROM tadir
+      WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_root_tree AND delflag = 'X'
+      INTO @DATA(lv_root_delflag).
     IF lt_root_kept IS NOT INITIAL AND lv_root_objects <= lines( lt_root_kept ).
+      CHECK lv_root_delflag = abap_true.
+      add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_OBJ' i_object = 'DEVC' i_name = CONV #( p_all )
+           i_info = |Root tree: only authorization objects kept for roles left - deletion flags of the request removed|
+           i_action = 'Delete content (abapGit)' ).
       RETURN.
     ENDIF.
     IF lv_root_objects > 0.
@@ -5565,8 +5596,9 @@ CLASS lcl_kit IMPLEMENTATION.
       COMMIT WORK.
     ENDIF.
     IF lv_left > 0 AND lv_left = lv_kept.
+      " the delete passes tried the kept objects too: their refusal is expected, not an error
       r = |{ lv_before - lv_left } object(s) deleted, { lv_left } authorization object(s) kept for roles | &&
-          |(UNINST_AUTH_KEPT)| && COND string( WHEN lv_rest IS NOT INITIAL THEN |; rest: { lv_rest }| ).
+          |(UNINST_AUTH_KEPT)|.
       RETURN.
     ENDIF.
     " fewer objects left = progress: the next round goes on (an object may only go once another
