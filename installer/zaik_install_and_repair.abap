@@ -2703,7 +2703,8 @@ CLASS lcl_kit IMPLEMENTATION.
     lr_tree = VALUE #( FOR lv_tree IN subtree( i_package ) ( sign = 'I' option = 'EQ' low = lv_tree ) ).
     CHECK lr_tree IS NOT INITIAL.
     SELECT object, obj_name FROM tadir
-      WHERE pgmid = 'R3TR' AND object IN ('SUSO', 'AUTH') AND devclass IN @lr_tree
+      WHERE pgmid = 'R3TR' AND object IN ('SUSO', 'AUTH', 'APIS') AND devclass IN @lr_tree
+        AND delflag = @space
       INTO TABLE @DATA(lt_tadir).
     DATA lt_users  TYPE string_table.
     DATA lt_apps   TYPE string_table.
@@ -2736,9 +2737,14 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDDO.
       CLEAR ls_tobj.
     ENDLOOP.
-    LOOP AT lt_tadir INTO DATA(ls_auth) WHERE object = 'AUTH'.
-      IF line_exists( lt_fields[ table_line = ls_auth-obj_name ] ).
-        APPEND |{ ls_auth-obj_name }| TO et_objects.
+    DATA(lt_kept_suso) = et_objects.
+    LOOP AT lt_tadir INTO DATA(ls_auth) WHERE object = 'AUTH' OR object = 'APIS'.
+      " APIS: release state of an object, name = object name, blanks, object type
+      SPLIT ls_auth-obj_name AT space INTO DATA(lv_api_name) DATA(lv_api_rest) ##NEEDED.
+      IF ( ls_auth-object = 'AUTH' AND line_exists( lt_fields[ table_line = ls_auth-obj_name ] ) )
+      OR ( ls_auth-object = 'APIS' AND ls_auth-obj_name CP '* SUSO' AND line_exists( lt_kept_suso[ table_line = lv_api_name ] ) ).
+        APPEND COND string( WHEN ls_auth-object = 'APIS' THEN |{ lv_api_name } (release state)|
+                            ELSE |{ ls_auth-obj_name }| ) TO et_objects.
       ENDIF.
     ENDLOOP.
     IF lt_apps IS NOT INITIAL.
@@ -5437,13 +5443,21 @@ CLASS lcl_kit IMPLEMENTATION.
       IF lv_objects > 0.
         auth_in_use( EXPORTING i_package  = ls_repo-package
                      IMPORTING et_objects = DATA(lt_auth_kept) e_users = DATA(lv_auth_users) ).
-        IF lt_auth_kept IS NOT INITIAL AND lv_objects <= lines( lt_auth_kept ).
+        " deletion flags of the purge are still there (a run that stopped at the kept objects):
+        " UNINST_OBJ runs once more and removes them, otherwise a new installation keeps them
+        DATA lr_kept_tree TYPE RANGE OF devclass.
+        lr_kept_tree = VALUE #( FOR lv_kept_pkg IN subtree( ls_repo-package ) ( sign = 'I' option = 'EQ' low = lv_kept_pkg ) ).
+        SELECT SINGLE @abap_true FROM tadir
+          WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_kept_tree AND delflag = 'X'
+          INTO @DATA(lv_kept_delflag).
+        IF lt_auth_kept IS NOT INITIAL AND lv_objects <= lines( lt_auth_kept ) AND lv_kept_delflag = abap_false.
           add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_AUTH_KEPT' i_object = 'DEVC' i_name = lv_name
                i_warn = abap_true
                i_info = |{ ls_repo-name }: { concat_lines_of( table = lt_auth_kept sep = `, ` ) } stay, used by | &&
                         |{ lv_auth_users } - the rest of the repository is gone| ).
           CONTINUE.
         ENDIF.
+        CLEAR lv_kept_delflag.
       ENDIF.
       IF lv_objects > 0 OR ( lv_registered = abap_true AND lv_packages > 0 ).
         add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_OBJ' i_object = 'DEVC' i_name = lv_name
@@ -5536,13 +5550,24 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_left) = COND i( WHEN package_exists( lv_package ) = abap_true
                             THEN lines( release_content( lv_package ) ) ).
+    " authorization objects that roles still use stay (UNINST_AUTH_KEPT): the rest counts as done
+    DATA lt_kept TYPE string_table.
+    IF lv_left > 0.
+      auth_in_use( EXPORTING i_package = lv_package IMPORTING et_objects = lt_kept ).
+    ENDIF.
+    DATA(lv_kept) = COND i( WHEN lv_left <= lines( lt_kept ) THEN lv_left ).
     " the purge deletes the packages as well, so UNINST_PKG does not run: the TADIR entries with
     " deletion flag of the open request are removed here (the request keeps the deletion).
     " Otherwise a new installation within the same request keeps the flag on objects whose
     " handler does not reset it (AUTH, SUSO) - a transport would delete them in the follow-on system
-    IF lv_left = 0 AND mv_critical = abap_true AND lr_tree IS NOT INITIAL.
+    IF lv_left = lv_kept AND mv_critical = abap_true AND lr_tree IS NOT INITIAL.
       DELETE FROM tadir WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_tree AND delflag = 'X'.
       COMMIT WORK.
+    ENDIF.
+    IF lv_left > 0 AND lv_left = lv_kept.
+      r = |{ lv_before - lv_left } object(s) deleted, { lv_left } authorization object(s) kept for roles | &&
+          |(UNINST_AUTH_KEPT)| && COND string( WHEN lv_rest IS NOT INITIAL THEN |; rest: { lv_rest }| ).
+      RETURN.
     ENDIF.
     " fewer objects left = progress: the next round goes on (an object may only go once another
     " one is gone, e.g. an authorization field after its authorization object); none = error
