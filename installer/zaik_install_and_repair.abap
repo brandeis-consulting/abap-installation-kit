@@ -778,6 +778,8 @@ CLASS lcl_kit DEFINITION FINAL.
                c_green   TYPE c LENGTH 4 VALUE '@08@',    " summary: nothing open, no error
                c_yellow  TYPE c LENGTH 4 VALUE '@09@',    " summary: steps open or need an explicit go
                c_red     TYPE c LENGTH 4 VALUE '@0A@'.    " summary: errors
+    " result prefix of an error of an earlier round whose finding the last round no longer has
+    CONSTANTS c_resolved TYPE string VALUE `Resolved in a later round - was:`.
 
     " list row: finding plus cell colors (the findings table itself stays the contract for callers)
     TYPES: BEGIN OF ty_row.
@@ -1014,6 +1016,8 @@ CLASS lcl_kit DEFINITION FINAL.
                                  RETURNING VALUE(r) TYPE string.
     METHODS last_message RETURNING VALUE(r) TYPE string.
     METHODS status_text IMPORTING is_issue TYPE ty_issue RETURNING VALUE(r) TYPE string.
+    " the row reports an error that is still there (not one a later round resolved)
+    METHODS is_error IMPORTING is_issue TYPE ty_issue RETURNING VALUE(r) TYPE abap_bool.
     METHODS save.
 
     METHODS display.
@@ -1392,10 +1396,15 @@ CLASS lcl_kit IMPLEMENTATION.
       <ls_cache>-result = refresh_caches( ).
       <ls_cache>-status = COND #( WHEN <ls_cache>-result CS 'ERROR' THEN c_open ELSE c_done ).
     ENDIF.
-    " earlier rounds: kept unless the last round has a row for the same finding (no doubles)
-    LOOP AT lt_history INTO DATA(ls_hist) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
-      IF line_exists( mt_issues[ category = ls_hist-category obj_name = ls_hist-obj_name ] ).
+    " earlier rounds: kept unless the last round has a row for the same finding (no doubles). An
+    " error of an earlier round whose finding the last round no longer has was resolved by a later
+    " round (e.g. a pull that needed a package with change recording first): it no longer counts
+    LOOP AT lt_history ASSIGNING FIELD-SYMBOL(<ls_hist>) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
+      IF line_exists( mt_issues[ category = <ls_hist>-category obj_name = <ls_hist>-obj_name ] ).
         DELETE lt_history.
+      ELSEIF is_error( <ls_hist> ) = abap_true.
+        <ls_hist>-result = |{ c_resolved } { <ls_hist>-result }|.
+        <ls_hist>-status = c_done.
       ENDIF.
     ENDLOOP.
     INSERT LINES OF lt_history INTO mt_issues INDEX 1.
@@ -1630,7 +1639,7 @@ CLASS lcl_kit IMPLEMENTATION.
     LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
       IF ls_issue-result CS 'GO NEEDED'.
         lv_go += 1.
-      ELSEIF ls_issue-result CS 'ERROR'.
+      ELSEIF is_error( ls_issue ) = abap_true.
         lv_error += 1.
       ELSEIF ls_issue-status = c_done.
         lv_done += 1.
@@ -6011,7 +6020,12 @@ CLASS lcl_kit IMPLEMENTATION.
                   WHEN c_ok     THEN `OK`
                   WHEN c_warn   THEN `WARNING`
                   WHEN c_green OR c_yellow OR c_red THEN `SUMMARY`
-                  ELSE COND #( WHEN is_issue-result CS 'ERROR' THEN `ERROR` ELSE `OPEN` ) ).
+                  ELSE COND #( WHEN is_error( is_issue ) = abap_true THEN `ERROR` ELSE `OPEN` ) ).
+  ENDMETHOD.
+
+
+  METHOD is_error.
+    r = xsdbool( is_issue-result CS 'ERROR' AND find( val = is_issue-result sub = c_resolved ) <> 0 ).
   ENDMETHOD.
 
 
@@ -6089,7 +6103,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                                             WHEN c_yellow THEN col_total
                                                             ELSE col_positive )
                             int = 1 ).
-      ELSEIF ls_issue-result CS 'ERROR' OR ls_issue-prio = 0.
+      ELSEIF is_error( ls_issue ) = abap_true OR ls_issue-prio = 0.
         ls_color = VALUE #( col = col_negative ).
       ELSEIF ls_issue-status = c_open OR ls_issue-status = c_warn OR ls_issue-result CS 'GO NEEDED'.
         ls_color = VALUE #( col = col_total ).
