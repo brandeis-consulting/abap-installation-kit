@@ -33,14 +33,20 @@ To update the kit, paste the new version over the old one.
    the installation descriptor from there.
 3. **Record changes in request:** a workbench request. Packages, pulls, activation, launchpad content and SU24
    values all go into it, so a transport landscape gets the same state.
-4. Mode **Install, update or repair**, **Test run only** checked, F8. The result list shows every step: what it
+4. **Repositories:** one check box per repository of the installation descriptor, read as soon as the entry
+   repository is entered (required ones are always installed; check optional ones like the demos).
+5. Mode **Install, update or repair**, **Test run only** checked, F8. The result list shows every step: what it
    would do, whether it is critical, reversible and transported (column EXPLAIN).
-5. Uncheck **Test run only**, F8 again. Choose the repositories (optional ones like the demos) and the steps.
-   Critical steps need an explicit selection.
-6. The summary row at the top shows the verdict: green = nothing open, yellow = steps open or a warning, red = errors.
+6. Uncheck **Test run only** and check **Do everything needed** (P_FORCE), F8 again. No popups: the run executes
+   all steps including the critical ones. Without P_FORCE it executes the safe steps only; critical ones stay
+   open (GO NEEDED) and run with a click on the row.
+7. The summary row at the top shows the verdict: green = nothing open, yellow = steps open or a warning, red =
+   errors. After a real installation the kit runs the unit tests (risk level harmless) and ATC of every
+   repository (rows `VERIFY_UNIT`, `VERIFY_ATC`; switch off with P_VERIFY).
 
-Uninstall works the same way (mode **Uninstall**). Authorization objects that a role still uses stay (warning
-`UNINST_AUTH_KEPT`); everything else of the repositories goes, the package `ZAIK` and the kit stay.
+Uninstall works the same way (mode **Uninstall**, all repositories checked by default). Authorization objects
+that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the package
+`ZAIK` and the kit stay.
 
 ### Without dialog (job, tests)
 
@@ -49,8 +55,7 @@ SUBMIT zaik_install_and_repair
   WITH p_inst   = abap_true      " or p_uninst
   WITH p_trkorr = 'A4HK900123'
   WITH p_test   = abap_false
-  WITH p_safe   = abap_true      " run the safe steps
-  WITH s_go     = ...            " critical categories to run, patterns like UNINST_* allowed
+  WITH p_force  = abap_true      " do everything needed (or: p_safe + s_go for chosen critical categories)
   WITH s_repo   = ...            " optional repositories by name, e.g. DEMOS
   WITH p_nodisp = abap_true
   AND RETURN.

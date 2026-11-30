@@ -53,7 +53,7 @@
 *&    consists of SAFE steps only.
 *&  - CRITICAL repairs (column RISK) change tables directly where SAP
 *&    offers no API, delete data, or uninstall. They run only when they
-*&    are selected explicitly (step popup, click on the row, S_GO).
+*&    have an explicit go (P_FORCE, click on the row, S_GO).
 *&    Without that they stay open with result "GO NEEDED". Column
 *&    EXPLAIN states for every category what is done, how it reaches a
 *&    transport system, the long-term effect and whether it is
@@ -219,7 +219,12 @@
 *& test run or repair). The table can be evaluated by SQL, e.g. by an AI
 *& assistant. The findings are also exported to memory ID
 *& ZAIK_INSTALL_AND_REPAIR (IMPORT issues ... after SUBMIT).
-*& P_NODISP runs without ALV and without popups (for SUBMIT from tests).
+*& P_NODISP runs without ALV (for SUBMIT from tests).
+*&
+*& Dialog without popups: the repositories are check boxes on the screen
+*& (from the descriptor of P_URL), a real run executes the SAFE steps;
+*& P_FORCE ("do everything needed") is the go for all CRITICAL steps,
+*& otherwise they stay open (GO NEEDED, click on the row).
 *&---------------------------------------------------------------------*
 REPORT zaik_install_and_repair.
 
@@ -227,6 +232,7 @@ TABLES: tadir, tdevc, sscrfields.
 DATA gv_category TYPE c LENGTH 14.    " for S_GO
 DATA gv_repo     TYPE c LENGTH 40.    " for S_REPO (repository names of the installation descriptor)
 DATA gv_desc_url TYPE string.         " repository whose descriptor defaults are on the screen
+DATA gv_repo_key TYPE string.         " mode and URL for which the repository check boxes got defaults
 
 " Single source: all labels are set in INITIALIZATION (no text pool, no
 " DDIC objects needed), so the report can be copied into any system.
@@ -270,10 +276,51 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
     SELECTION-SCREEN COMMENT 3(60) t_test FOR FIELD p_test.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_force AS CHECKBOX DEFAULT abap_false.
+    SELECTION-SCREEN COMMENT 3(70) t_force FOR FIELD p_force.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
     PARAMETERS p_adv AS CHECKBOX DEFAULT abap_false USER-COMMAND adv.
     SELECTION-SCREEN COMMENT 3(60) t_adv FOR FIELD p_adv.
   SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b2.
+
+" repositories of the installation descriptor, one check box each (labels and visibility from the
+" descriptor of P_URL; in install mode the required ones are always set). Without dialog: S_REPO
+SELECTION-SCREEN BEGIN OF BLOCK b7 WITH FRAME TITLE t_b07.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r1 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r1 FOR FIELD p_r1.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r2 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r2 FOR FIELD p_r2.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r3 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r3 FOR FIELD p_r3.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r4 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r4 FOR FIELD p_r4.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r5 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r5 FOR FIELD p_r5.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r6 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r6 FOR FIELD p_r6.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r7 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r7 FOR FIELD p_r7.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS p_r8 AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(75) t_r8 FOR FIELD p_r8.
+  SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b7.
 
 " advanced: repositories and execution without dialog (SUBMIT, background)
 SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE t_b03.
@@ -879,12 +926,9 @@ CLASS lcl_kit DEFINITION FINAL.
     DATA mt_badi_missing   TYPE STANDARD TABLE OF ty_c_error WITH EMPTY KEY.
     " selected repositories (names in upper case)
     DATA mt_repo_sel TYPE string_table.
-    " execution: SAFE steps (P_SAFE / step popup), deselected SAFE categories, categories listed in
-    " the step popup (without "later rounds" only these), explicit go for categories (S_GO, popup, click)
+    " execution: SAFE steps (dialog, P_SAFE, P_FORCE), explicit go for CRITICAL categories (S_GO,
+    " P_FORCE, click on the row)
     DATA mv_safe     TYPE abap_bool.
-    DATA mv_later    TYPE abap_bool VALUE abap_true.
-    DATA mt_skip     TYPE string_table.
-    DATA mt_listed   TYPE string_table.
     DATA mr_go       TYPE RANGE OF ty_category.
     DATA mv_executed TYPE abap_bool.
     " subpackages a pull could not create without change recording: "package|repository package"
@@ -1037,10 +1081,9 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS is_critical IMPORTING i_category TYPE csequence RETURNING VALUE(r) TYPE abap_bool.
     METHODS explain IMPORTING i_category TYPE csequence RETURNING VALUE(r) TYPE string.
     METHODS may_execute IMPORTING i_category TYPE csequence RETURNING VALUE(r) TYPE abap_bool.
-    " dialog: repositories and steps chosen in popups
+    " dialog: repositories from the check boxes of the screen (no popups)
     METHODS start_dialog RETURNING VALUE(r) TYPE abap_bool.
     METHODS select_repositories IMPORTING i_dialog TYPE abap_bool RETURNING VALUE(r) TYPE abap_bool.
-    METHODS select_steps RETURNING VALUE(r) TYPE abap_bool.
     METHODS popup_select IMPORTING i_title TYPE csequence CHANGING ct_rows TYPE tt_choice
                          RETURNING VALUE(r) TYPE abap_bool.
     METHODS all_selected RETURNING VALUE(r) TYPE abap_bool.
@@ -1117,7 +1160,9 @@ CLASS lcl_kit IMPLEMENTATION.
     t_all    = 'Root package (all below)'.
     t_trkorr = 'Record changes in request'.
     t_test   = 'Test run only (nothing is changed)'.
+    t_force  = 'Do everything needed, incl. CRITICAL steps (no questions)'.
     t_adv    = 'Show advanced settings'.
+    t_b07    = 'Repositories'.
     t_b03    = 'Advanced: repositories and execution without dialog'.
     t_repo   = 'Repositories (empty = required)'.
     t_safe   = 'Execute SAFE steps without asking'.
@@ -1190,6 +1235,33 @@ CLASS lcl_kit IMPLEMENTATION.
         MESSAGE lcl_descriptor=>gv_error TYPE 'S' DISPLAY LIKE 'W'.
       ENDIF.
     ENDIF.
+    " repositories of the descriptor as check boxes: defaults once per mode and URL (install: the
+    " required ones; uninstall: all), the labels every time
+    DATA(lt_repos) = lcl_descriptor=>gs-repositories.
+    DATA(lv_repo_key) = |{ p_uninst }{ p_url }|.
+    DO 8 TIMES.
+      DATA(lv_index) = sy-index.
+      FIELD-SYMBOLS: <lv_check> TYPE any, <lv_label> TYPE any.
+      UNASSIGN: <lv_check>, <lv_label>.
+      DATA(lv_check_name) = |P_R{ lv_index }|.
+      DATA(lv_label_name) = |T_R{ lv_index }|.
+      ASSIGN (lv_check_name) TO <lv_check>.
+      ASSIGN (lv_label_name) TO <lv_label>.
+      CHECK <lv_check> IS ASSIGNED AND <lv_label> IS ASSIGNED.
+      IF lv_index > lines( lt_repos ).
+        CLEAR: <lv_check>, <lv_label>.
+        CONTINUE.
+      ENDIF.
+      DATA(ls_repo) = lt_repos[ lv_index ].
+      <lv_label> = |{ ls_repo-name } ({ COND string( WHEN ls_repo-optional = abap_true THEN `optional` ELSE `required` ) }): | &&
+                   |{ ls_repo-description }|.
+      IF gv_repo_key <> lv_repo_key.
+        <lv_check> = xsdbool( p_uninst = abap_true OR ls_repo-optional = abap_false ).
+      ELSEIF p_inst = abap_true AND ls_repo-optional = abap_false.
+        <lv_check> = abap_true.
+      ENDIF.
+    ENDDO.
+    gv_repo_key = lv_repo_key.
     " only the fields of the chosen mode; the rest with "Show advanced settings"
     " deploy mode: service binding and the package for launchpad content instead of the root package
     LOOP AT SCREEN INTO DATA(ls_screen).
@@ -1199,6 +1271,17 @@ CLASS lcl_kit IMPLEMENTATION.
          OR ( ls_screen-group1 = 'DEP' AND p_depl = abap_false )
          OR ( ls_screen-group1 = 'ALL' AND p_depl = abap_true ).
         ls_screen-active = 0.
+        MODIFY SCREEN FROM ls_screen.
+      ENDIF.
+      " repository lines: only as many as the descriptor has, not in deploy mode; required ones
+      " cannot be deselected when installing
+      IF ( ls_screen-name CP 'P_R+' OR ls_screen-name CP 'T_R+' ) AND ls_screen-name+3(1) CA '12345678'.
+        DATA(lv_line) = CONV i( ls_screen-name+3(1) ).
+        IF p_depl = abap_true OR lv_line > lines( lt_repos ).
+          ls_screen-active = 0.
+        ELSEIF ls_screen-name(1) = 'P' AND p_inst = abap_true AND lt_repos[ lv_line ]-optional = abap_false.
+          ls_screen-input = 0.
+        ENDIF.
         MODIFY SCREEN FROM ls_screen.
       ENDIF.
     ENDLOOP.
@@ -1293,7 +1376,7 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_what = `Runs without dialog: CRITICAL categories (column RISK, e.g. UNINST_OBJ, LANG_DASH; patterns ` &&
                   `like UNINST_* allowed) that may run. Critical steps change tables directly where SAP has no ` &&
                   `API, delete data or uninstall; without a go they stay open with GO NEEDED. Read column ` &&
-                  `EXPLAIN in a test run first. In dialog you select them in the step popup.`.
+                  `EXPLAIN in a test run first. In dialog: P_FORCE (all) or a click on the row.`.
         lv_critical = `Yes - this field is the go.`.
         lv_reversible = `Per category - column EXPLAIN.`.
         lv_transport = `Per category - column EXPLAIN.`.
@@ -1359,6 +1442,19 @@ CLASS lcl_kit IMPLEMENTATION.
                   `mass activation activates them (e.g. views with errors that are not inactive).`.
         lv_reversible = `Remove them from the worklist.`.
         lv_transport = `Local only; the activation is recorded in a request.`.
+      WHEN 'P_FORCE'.
+        lv_what = `Do everything needed in one run, without questions: the SAFE steps and every CRITICAL ` &&
+                  `category of the chosen mode (a go for all, like S_GO = *). Uninstall: deletes the selected ` &&
+                  `repositories with their data in one go. Start a test run first to see what will happen.`.
+        lv_critical = `Yes - this is the explicit go for all CRITICAL steps (column RISK, EXPLAIN).`.
+        lv_reversible = `Per step, see EXPLAIN; an uninstall only by a new installation.`.
+        lv_transport = `Every change in P_TRKORR.`.
+      WHEN 'P_REPOS'.
+        lv_what = `Repositories of the installation descriptor (read when the entry repository is entered). ` &&
+                  `Install: the required ones always, optional ones by choice, plus what they depend on. ` &&
+                  `Uninstall: the checked ones (all by default). Without dialog: S_REPO.`.
+        lv_reversible = `Install: uninstall; uninstall: new installation.`.
+        lv_transport = `Every change in P_TRKORR.`.
       WHEN 'P_VERIFY'.
         lv_what = `After a real installation: ABAP Unit tests (risk level harmless) and ATC with the system ` &&
                   `default check variant for every installed repository (VERIFY_UNIT, VERIFY_ATC). Failed tests ` &&
@@ -1404,8 +1500,13 @@ CLASS lcl_kit IMPLEMENTATION.
       " role and business catalog are proposed here only when no screen proposed them
       apply_defaults( xsdbool( gv_desc_url IS INITIAL ) ).
     ENDIF.
-    mv_safe = p_safe.
+    " a real run from the screen executes the SAFE steps (no step popup); P_FORCE is the go for
+    " every CRITICAL category as well - "do everything needed"
+    mv_safe = xsdbool( p_safe = abap_true OR p_force = abap_true OR lv_dialog = abap_true ).
     mr_go = CORRESPONDING #( s_go[] ).
+    IF p_force = abap_true.
+      APPEND VALUE #( sign = 'I' option = 'CP' low = '*' ) TO mr_go.
+    ENDIF.
     IF p_depl = abap_true.
       " one app: no repositories, no Basis steps
       p_basis = abap_false.
@@ -1448,10 +1549,6 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       IF p_test = abap_true.
         fix_all( ).
-        EXIT.
-      ENDIF.
-      " dialog: the user chooses the steps after the first detection
-      IF lv_round = 1 AND lv_dialog = abap_true AND select_steps( ) = abap_false.
         EXIT.
       ENDIF.
       IF mv_safe = abap_false AND mr_go IS INITIAL.
@@ -1521,40 +1618,24 @@ CLASS lcl_kit IMPLEMENTATION.
               |(e.g. $ABAPGIT), pull, then start the kit again.| TYPE 'I' DISPLAY LIKE 'E'.
       RETURN.
     ENDIF.
-    " the clear question before anything happens: Basis steps change authorizations of users -
-    " installing: create the role and assign it; uninstalling: delete the kit's role
-    DATA lv_answer TYPE c LENGTH 1.
-    CALL FUNCTION 'POPUP_TO_CONFIRM'
-      EXPORTING
-        titlebar              = COND string( WHEN p_uninst = abap_true THEN `Delete role and authorizations?`
-                                             ELSE `Basis steps (optional)` )
-        text_question         = COND string(
-          WHEN p_uninst = abap_true
-            THEN |Also delete role { p_role } with its authorizations, profile and user assignments? | &&
-                 |Only if the kit created it; launchpad apps and catalogs are removed anyway. | &&
-                 |No = the role stays (e.g. maintained by the role administration). | &&
-                 |Business catalogs stay: after a new installation they work again.|
-          " (the popup shows about 400 characters)
-          ELSE |Also do the Basis steps? Role { p_role } with the launchpad catalog(s) and SU24 | &&
-               |authorizations (open fields *, profile generated), assigned to { p_user } - changes | &&
-               |authorizations, usually done by the role administration.| &&
-               COND string( WHEN p_bcat IS NOT INITIAL
-                 THEN | Business catalog { p_bcat }: gets all apps - LOCAL in client { sy-mandt } | &&
-                      |only, NOT transported (repeat in every client/system).| ) )
-        text_button_1         = 'Yes'
-        text_button_2         = 'No'
-        default_button        = COND char1( WHEN p_basis = abap_true THEN '1' ELSE '2' )
-        display_cancel_button = abap_true
-      IMPORTING
-        answer                = lv_answer
-      EXCEPTIONS
-        OTHERS                = 1.
-    CASE lv_answer.
-      WHEN '1'. p_basis = abap_true.
-      WHEN '2'. p_basis = abap_false.
-      WHEN OTHERS. RETURN.
-    ENDCASE.
-    r = select_repositories( abap_true ).
+    " no popups: the repositories come from the check boxes of the screen, the Basis steps (role)
+    " from P_BASIS, the go for CRITICAL steps from P_FORCE / S_GO
+    IF s_repo[] IS INITIAL.
+      DO lines( lcl_descriptor=>gs-repositories ) TIMES.
+        CHECK sy-index <= 8.
+        DATA(lv_index) = sy-index.
+        DATA(lv_check_name) = |P_R{ lv_index }|.
+        ASSIGN (lv_check_name) TO FIELD-SYMBOL(<lv_check>).
+        IF sy-subrc = 0 AND <lv_check> = abap_true.
+          APPEND VALUE #( sign = 'I' option = 'EQ' low = lcl_descriptor=>gs-repositories[ lv_index ]-name ) TO s_repo.
+        ENDIF.
+      ENDDO.
+      " uninstall: none checked means none (S_REPO empty would mean all)
+      IF s_repo[] IS INITIAL AND p_uninst = abap_true.
+        APPEND VALUE #( sign = 'I' option = 'EQ' low = '-' ) TO s_repo.
+      ENDIF.
+    ENDIF.
+    r = select_repositories( abap_false ).
   ENDMETHOD.
 
 
@@ -1608,51 +1689,6 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD select_steps.
-    " real run in dialog: the user chooses the steps of the result - SAFE ones preselected,
-    " CRITICAL ones never
-    CONSTANTS lc_later TYPE c LENGTH 30 VALUE '(later rounds)'.
-    DATA lt_rows TYPE tt_choice.
-    LOOP AT mt_issues INTO DATA(ls_issue) WHERE action IS NOT INITIAL AND status = c_open.
-      CHECK NOT line_exists( lt_rows[ name = ls_issue-category ] ).
-      DATA(lv_count) = 0.
-      LOOP AT mt_issues TRANSPORTING NO FIELDS
-           WHERE category = ls_issue-category AND action IS NOT INITIAL AND status = c_open.
-        lv_count += 1.
-      ENDLOOP.
-      APPEND VALUE #( sel  = xsdbool( ls_issue-risk <> 'CRITICAL' )
-                      name = ls_issue-category
-                      kind = ls_issue-risk
-                      info = |{ lv_count } x { ls_issue-action } - { ls_issue-explain }| ) TO lt_rows.
-    ENDLOOP.
-    CHECK lt_rows IS NOT INITIAL.
-    APPEND VALUE #( sel = abap_true name = lc_later kind = 'SAFE'
-                    info = `SAFE steps that appear only after these steps (e.g. pull after registration): ` &&
-                           `execute them as well, so one run installs everything` ) TO lt_rows.
-    IF popup_select( EXPORTING i_title = `Execute which steps? (CRITICAL only if selected)`
-                     CHANGING  ct_rows = lt_rows ) = abap_false.
-      RETURN.
-    ENDIF.
-    CLEAR: mt_skip, mt_listed, mr_go.
-    LOOP AT lt_rows INTO DATA(ls_row).
-      IF ls_row-name = lc_later.
-        mv_later = ls_row-sel.
-        CONTINUE.
-      ENDIF.
-      APPEND condense( ls_row-name ) TO mt_listed.
-      IF ls_row-kind = 'CRITICAL'.
-        IF ls_row-sel = abap_true.
-          APPEND VALUE #( sign = 'I' option = 'EQ' low = ls_row-name ) TO mr_go.
-        ENDIF.
-      ELSEIF ls_row-sel = abap_false.
-        APPEND condense( ls_row-name ) TO mt_skip.
-      ENDIF.
-    ENDLOOP.
-    mv_safe = abap_true.
-    r = abap_true.
-  ENDMETHOD.
-
-
   METHOD popup_select.
     " SAP's selection popup with check boxes; r = false: cancelled
     DATA lv_exit  TYPE c LENGTH 1.
@@ -1701,15 +1737,13 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD may_execute.
-    " explicit go (S_GO, step popup, click on the row) for any category; otherwise SAFE steps only
-    " with P_SAFE / the step popup, without the ones deselected there
+    " explicit go (S_GO, P_FORCE, click on the row) for any category; otherwise SAFE steps only
+    " (dialog, P_SAFE, P_FORCE)
     IF mr_go IS NOT INITIAL AND i_category IN mr_go.
       r = abap_true.
       RETURN.
     ENDIF.
-    CHECK is_critical( i_category ) = abap_false AND mv_safe = abap_true.
-    r = xsdbool( NOT line_exists( mt_skip[ table_line = i_category ] )
-                 AND ( mv_later = abap_true OR line_exists( mt_listed[ table_line = i_category ] ) ) ).
+    r = xsdbool( is_critical( i_category ) = abap_false AND mv_safe = abap_true ).
   ENDMETHOD.
 
 
@@ -5477,13 +5511,13 @@ CLASS lcl_kit IMPLEMENTATION.
     IF cs_issue-action IS INITIAL OR cs_issue-status = c_done.
       RETURN.
     ENDIF.
-    " only chosen steps run: critical ones with an explicit go (step popup, click, S_GO), safe ones
-    " with P_SAFE / the step popup. The test run still shows what they would do, so the go can be
-    " given on the basis of the test run and EXPLAIN
+    " only chosen steps run: critical ones with an explicit go (P_FORCE, click, S_GO), safe ones in
+    " dialog or with P_SAFE. The test run still shows what they would do, so the go can be given on
+    " the basis of the test run and EXPLAIN
     IF i_test = abap_false AND may_execute( cs_issue-category ) = abap_false.
       cs_issue-result = COND #( WHEN is_critical( cs_issue-category ) = abap_true
-                                THEN |GO NEEDED: critical - read EXPLAIN, then select it (dialog) or set S_GO { cs_issue-category }|
-                                ELSE |NOT SELECTED: select the step (dialog) or set P_SAFE| ).
+                                THEN |GO NEEDED: critical - read EXPLAIN, then click the row, run with P_FORCE or set S_GO { cs_issue-category }|
+                                ELSE |NOT SELECTED: run with P_SAFE or P_FORCE| ).
       cs_issue-status = c_open.
       RETURN.
     ENDIF.
@@ -6463,6 +6497,24 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_test.
   lcl_kit=>show_help( 'P_TEST' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_adv.
   lcl_kit=>show_help( 'P_ADV' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_force.
+  lcl_kit=>show_help( 'P_FORCE' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r1.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r2.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r3.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r4.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r5.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r6.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r7.
+  lcl_kit=>show_help( 'P_REPOS' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r8.
+  lcl_kit=>show_help( 'P_REPOS' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR s_repo-low.
   lcl_kit=>show_help( 'S_REPO' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_safe.
