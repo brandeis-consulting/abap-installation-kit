@@ -70,9 +70,9 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
    `main` – see [Contract 1](#contract-1-installation-descriptor) and the
    [ABAP-PRC descriptor](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json):
    - `rootPackage`, `packages` with parent and `languageVersion` (`abapCloud` / `standardAbap`) – the kit creates
-     missing packages with the right ABAP language version before the pull.
-   - `templates`: one package per language version whose attributes (software component, transport layer) new
-     packages copy.
+     missing packages with the right ABAP language version before the pull. New packages take software
+     component and transport layer from the root package (Standard ABAP: `HOME` if the root's component allows
+     ABAP Cloud only). Optional `templates` (one package per language version) override that.
    - `manualContent`: packages for what the kit creates outside any repository (launchpad catalogs and apps,
      service groups). For a GitHub project they must lie outside the repository packages – otherwise abapGit
      would try to delete them on every pull.
@@ -107,8 +107,9 @@ The kit never asks for or stores GitHub credentials. Public repositories need no
 ## Contract 1: installation descriptor
 
 A file `installer/installation-descriptor.json` in the project's entry repository (branch `main`): root package,
-template packages, package structure with the ABAP language version of every package, repositories in installation
-order (required or optional), launchpad catalogs, object name patterns. Example:
+packages for manual content, package structure with the ABAP language version of every package, repositories in
+installation order (required or optional), launchpad catalogs, object name patterns, optional template packages.
+Example:
 [ABAP-PRC](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json).
 
 ## Contract 2: deployment descriptors

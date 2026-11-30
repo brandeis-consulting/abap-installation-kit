@@ -19,8 +19,8 @@
 *& Installation descriptor: installer/installation-descriptor.json in
 *& the entry repository (P_URL), read via HTTPS from
 *& raw.githubusercontent.com (branch main), else through abapGit. It
-*& names the root package, the template packages, the packages for
-*& manual content, the package structure with the ABAP language version
+*& names the root package, the packages for manual content, optional
+*& template packages, the package structure with the ABAP language version
 *& of every package, the repositories (order = installation order,
 *& optional or required, dependencies), the launchpad catalogs, role
 *& and business catalog, and the object name patterns.
@@ -66,7 +66,8 @@
 *& Prio 0 - precondition:
 *&  NO_DESCRIPTOR installation descriptor not readable or invalid
 *&  ROOT_MISSING  root package P_ALL does not exist (the customer creates
-*&                it as ABAP for Cloud Development, with the templates)
+*&                it as ABAP for Cloud Development; new packages take its
+*&                software component and transport layer)
 *&  ROOT_LANG     root package is not ABAP for Cloud Development (hint:
 *&                the package API cannot change the language version)
 *&  ABAPGIT_ABSENT abapGit developer version not installed
@@ -1174,8 +1175,8 @@ CLASS lcl_kit IMPLEMENTATION.
     t_sgo    = 'Go for CRITICAL categories'.
     t_nodisp = 'No list and no popups (log only)'.
     t_b04    = 'Advanced: packages and object set'.
-    t_tplac  = 'Template ABAP Cloud'.
-    t_tplnac = 'Template Standard ABAP'.
+    t_tplac  = 'Template ABAP Cloud (optional)'.
+    t_tplnac = 'Template Std. ABAP (optional)'.
     t_man    = 'Manual content (ABAP Cloud)'.
     t_mannac = 'Manual content (Standard ABAP)'.
     t_root   = 'Packages (incl. subpackages)'.
@@ -1354,7 +1355,7 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'P_URL'.
         lv_what = `Entry repository on GitHub. The kit reads installer/installation-descriptor.json on branch main via HTTPS ` &&
                   `(raw.githubusercontent.com, SSL setup as for abapGit; otherwise through abapGit). The descriptor ` &&
-                  `names root package, templates, package structure with language versions, repositories and ` &&
+                  `names root package, package structure with language versions, repositories and ` &&
                   `launchpad catalogs - the kit contains no project-specific values. Reading changes nothing.`.
       WHEN 'P_ALL'.
         lv_what = `Root package of the installation (default from the installation descriptor). The packages of ` &&
@@ -1395,9 +1396,10 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_what = `No result list and no popups (for SUBMIT from tests): the findings go to memory ID ` &&
                   `ZAIK_INSTALL_AND_REPAIR and to table ZAIK_FINDING (if it exists).`.
       WHEN 'P_TPLAC' OR 'P_TPLNAC'.
-        lv_what = `Package the customer created as template for the packages of this language version: the ` &&
-                  `kit gives new and existing packages of that language version its software component and ` &&
-                  `transport layer (PKG_ATTR, package API). Default from the installation descriptor.`.
+        lv_what = `Optional: package whose software component and transport layer the packages of this ` &&
+                  `language version get (PKG_ATTR, package API). Empty (usual): new packages take them from the ` &&
+                  `root package; Standard ABAP packages get component HOME if the root's component allows ABAP ` &&
+                  `Cloud only. An installation descriptor may propose it (key templates, optional).`.
         lv_reversible = `Package attributes: in SE21/ADT.`.
         lv_transport = `Package changes are recorded in the request (R3TR DEVC).`.
       WHEN 'P_MAN' OR 'P_MANNAC'.
