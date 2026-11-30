@@ -767,9 +767,22 @@ CLASS lcl_kit DEFINITION FINAL.
                c_open    TYPE c LENGTH 4 VALUE '@5C@',
                c_done    TYPE c LENGTH 4 VALUE '@5B@',
                c_tested  TYPE c LENGTH 4 VALUE '@5D@',
-               c_hint    TYPE c LENGTH 4 VALUE '@1E@'.
+               c_hint    TYPE c LENGTH 4 VALUE '@0S@',    " information, nothing to do
+               c_ok      TYPE c LENGTH 4 VALUE '@01@',    " checked and fine (a hint without anything to do)
+               c_warn    TYPE c LENGTH 4 VALUE '@AH@',    " works, but a function fails until someone acts (outside the kit)
+               c_green   TYPE c LENGTH 4 VALUE '@08@',    " summary: nothing open, no error
+               c_yellow  TYPE c LENGTH 4 VALUE '@09@',    " summary: steps open or need an explicit go
+               c_red     TYPE c LENGTH 4 VALUE '@0A@'.    " summary: errors
+
+    " list row: finding plus cell colors (the findings table itself stays the contract for callers)
+    TYPES: BEGIN OF ty_row.
+             INCLUDE TYPE ty_issue.
+    TYPES:   t_color TYPE lvc_t_scol,
+           END OF ty_row.
 
     DATA mt_issues   TYPE tt_issue.
+    DATA mt_rows     TYPE STANDARD TABLE OF ty_row WITH EMPTY KEY.
+    DATA mv_verdict  TYPE string.
     DATA mo_alv      TYPE REF TO cl_salv_table.
     DATA mr_packages TYPE RANGE OF devclass.
     DATA mv_pool       TYPE program.
@@ -842,7 +855,9 @@ CLASS lcl_kit DEFINITION FINAL.
                           i_name     TYPE sobj_name
                           i_devclass TYPE devclass OPTIONAL
                           i_info     TYPE csequence
-                          i_action   TYPE csequence OPTIONAL.
+                          i_action   TYPE csequence OPTIONAL
+                          i_ok       TYPE abap_bool DEFAULT abap_false
+                          i_warn     TYPE abap_bool DEFAULT abap_false.
 
     " git problems
     METHODS find_orphan_tadir.
@@ -991,6 +1006,7 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS save.
 
     METHODS display.
+    METHODS fill_rows.
     METHODS on_link_click FOR EVENT link_click OF cl_salv_events_table IMPORTING row column.
 ENDCLASS.
 
@@ -1598,6 +1614,8 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_go)    = 0.
     DATA(lv_error) = 0.
     DATA(lv_hint)  = 0.
+    DATA(lv_ok)    = 0.
+    DATA(lv_warn)  = 0.
     LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
       IF ls_issue-result CS 'GO NEEDED'.
         lv_go += 1.
@@ -1605,17 +1623,35 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_error += 1.
       ELSEIF ls_issue-status = c_done.
         lv_done += 1.
+      ELSEIF ls_issue-status = c_ok.
+        lv_ok += 1.
+      ELSEIF ls_issue-status = c_warn.
+        lv_warn += 1.
       ELSEIF ls_issue-status = c_hint.
         lv_hint += 1.
       ELSE.
         lv_open += 1.
       ENDIF.
     ENDLOOP.
-    APPEND VALUE #( prio = 9 status = c_hint kind = 'Summary' category = 'SUMMARY' object = 'DEVC' obj_name = p_all
+    " traffic light and verdict for the list header: all fine is visible at a glance
+    DATA(lv_blocked) = xsdbool( line_exists( mt_issues[ prio = 0 ] ) ).
+    DATA(lv_light) = COND #( WHEN lv_error > 0 OR lv_blocked = abap_true THEN c_red
+                             WHEN lv_open > 0 OR lv_go > 0              THEN c_yellow
+                             ELSE c_green ).
+    mv_verdict = |{ COND string( WHEN p_test = abap_true THEN `Test run` ELSE `Run` ) }: | &&
+                 COND string( WHEN lv_error > 0 THEN |{ lv_error } error(s) - see the red rows|
+                              WHEN lv_blocked = abap_true THEN `blocked - see the red rows`
+                              WHEN lv_open > 0 OR lv_go > 0
+                                THEN |{ lv_open + lv_go } step(s) open - see the yellow rows|
+                              WHEN p_test = abap_true AND lv_done = 0
+                                THEN `all fine, nothing to do`
+                              ELSE `all fine` ) &&
+                 COND string( WHEN lv_warn > 0 THEN |, { lv_warn } warning(s) outside the kit| ).
+    APPEND VALUE #( prio = 9 status = lv_light kind = 'Summary' category = 'SUMMARY' object = 'DEVC' obj_name = p_all
                     info = |{ COND string( WHEN p_test = abap_true THEN `Test run` ELSE `Run` ) }| &&
                            |{ COND string( WHEN p_uninst = abap_true THEN ` (uninstall)` ) }: | &&
                            |{ lv_done } done, { lv_open } open, { lv_go } need an explicit go, | &&
-                           |{ lv_error } error(s), { lv_hint } hint(s); request | &&
+                           |{ lv_error } error(s), { lv_warn } warning(s), { lv_ok } OK, { lv_hint } hint(s); request | &&
                            |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }; | &&
                            |repositories { concat_lines_of( table = mt_repo_sel sep = `, ` ) }| )
            TO mt_issues.
@@ -1870,7 +1906,10 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD add.
     APPEND VALUE #( prio     = i_prio
-                    status   = COND #( WHEN i_action IS INITIAL THEN c_hint ELSE c_open )
+                    status   = COND #( WHEN i_action IS NOT INITIAL THEN c_open
+                                       WHEN i_warn = abap_true     THEN c_warn
+                                       WHEN i_ok = abap_true       THEN c_ok
+                                       ELSE c_hint )
                     kind     = i_kind
                     category = i_category
                     object   = i_object
@@ -1956,7 +1995,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `Local only; the activation itself is recorded in a request.`
       WHEN 'TO_WORKLIST'    THEN `Puts the object into the inactive worklist (API) so that a mass activation takes it. ` &&
                                  `Local only; the activation itself is recorded in a request.`
-      WHEN 'USER_NO_MAIL'   THEN `Hint only (ABAP-PRC specific): maintain the mail address in SU01 (the kit changes ` &&
+      WHEN 'USER_NO_MAIL'   THEN `Warning (ABAP-PRC specific): maintain the mail address in SU01 (the kit changes ` &&
                                  `no user data).`
       WHEN 'SU24_EMPTY'     THEN `Hint only: maintain SU24 default values (SU22/SU24 are not part of the repositories).`
       WHEN 'APP_AUTH'       THEN `Read only: lists what the application needs (S_START R3TR G4BA/SAJC <name> - the ` &&
@@ -2251,7 +2290,8 @@ CLASS lcl_kit IMPLEMENTATION.
       IF lv_values = abap_false.
         add( i_kind = c_follow i_category = 'SU24_EMPTY' i_object = ls_app-object i_name = ls_app-obj_name
              i_devclass = ls_app-devclass
-             i_info = |No SU24 default values (hash { ls_hash-name }): roles get no proposals for this application| ).
+             i_info = |No SU24 default values in the repository (hash { ls_hash-name }): the app works, but a role | &&
+                      |built from it gets no authorization proposals - the role administration maintains them by hand| ).
       ENDIF.
       CLEAR lv_values.
     ENDLOOP.
@@ -2333,11 +2373,12 @@ CLASS lcl_kit IMPLEMENTATION.
 
       add( i_kind = c_follow i_category = 'APP_AUTH' i_object = ls_app-object i_name = ls_app-obj_name
            i_devclass = ls_app-devclass
+           i_ok = xsdbool( lv_missing IS INITIAL )
            i_info = COND string(
                       WHEN lv_needed IS INITIAL
                         THEN |User { lv_user }: nothing to check (no SU24 proposals, see SU24_EMPTY)|
                       WHEN lv_missing IS INITIAL
-                        THEN |User { lv_user }: all present - needs: { lv_needed }|
+                        THEN |User { lv_user }: OK, has all authorizations the app needs ({ lv_needed })|
                       ELSE |User { lv_user }: MISSING { lv_missing } - needs: { lv_needed }| ) ).
       IF lv_missing IS NOT INITIAL.
         lv_count += 1.
@@ -2694,6 +2735,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     IF mv_content_sources IS NOT INITIAL.
       add( i_kind = c_install i_category = 'CONTENT' i_object = 'DEVC' i_name = CONV #( content_root( ) )
+           i_ok = xsdbool( mv_content_error IS INITIAL )
            i_info = |{ lines( ls_content-catalogs ) } catalog(s), { lines( ls_content-apps ) } app(s), | &&
                     |{ lines( ls_content-su24 ) } SU24 definition(s) from the deployment descriptors | &&
                     |of { mv_content_sources }| ).
@@ -4628,7 +4670,7 @@ CLASS lcl_kit IMPLEMENTATION.
       " translation files only (.i18n.*): abapGit cannot import all of them on every release, a pull
       " does not change them - hint, translate in the system if needed (tools: ZPRC_TRANSLATE_DE)
       IF lv_i18n > 0.
-        add( i_prio = 2 i_kind = c_install i_category = 'REPO_I18N' i_object = 'DEVC' i_name = lv_name
+        add( i_prio = 2 i_kind = c_install i_category = 'REPO_I18N' i_object = 'DEVC' i_name = lv_name i_ok = abap_true
              i_info = |{ ls_repo-name }: { lv_i18n } translation file(s) differ from GitHub - not importable here, | &&
                       |harmless for the function (texts in the original language)| ).
       ENDIF.
@@ -5181,6 +5223,7 @@ CLASS lcl_kit IMPLEMENTATION.
       INTO @DATA(lv_mail).
     IF sy-subrc <> 0.
       add( i_prio = 3 i_kind = c_follow i_category = 'USER_NO_MAIL' i_object = 'USER' i_name = CONV #( sy-uname )
+           i_warn = abap_true
            i_info = |User { sy-uname } has no mail address (SU01): run and error mails of ABAP-PRC fail | &&
                     |(ZPRC_NOTIFICATION/004); maintain it for every user that schedules PRC jobs| ).
     ENDIF.
@@ -5769,6 +5812,9 @@ CLASS lcl_kit IMPLEMENTATION.
                   WHEN c_done   THEN `DONE`
                   WHEN c_tested THEN `TESTED`
                   WHEN c_hint   THEN `HINT`
+                  WHEN c_ok     THEN `OK`
+                  WHEN c_warn   THEN `WARNING`
+                  WHEN c_green OR c_yellow OR c_red THEN `SUMMARY`
                   ELSE COND #( WHEN is_issue-result CS 'ERROR' THEN `ERROR` ELSE `OPEN` ) ).
   ENDMETHOD.
 
@@ -5834,22 +5880,56 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD fill_rows.
+    " same order as MT_ISSUES (the click event addresses MT_ISSUES by row index);
+    " colors: summary by its traffic light, errors red, open steps yellow, executed steps green
+    CLEAR mt_rows.
+    LOOP AT mt_issues INTO DATA(ls_issue).
+      APPEND INITIAL LINE TO mt_rows ASSIGNING FIELD-SYMBOL(<ls_row>).
+      <ls_row> = CORRESPONDING #( ls_issue ).
+      DATA(ls_color) = VALUE lvc_s_colo( ).
+      IF ls_issue-category = 'SUMMARY'.
+        ls_color = VALUE #( col = SWITCH #( ls_issue-status WHEN c_red    THEN col_negative
+                                                            WHEN c_yellow THEN col_total
+                                                            ELSE col_positive )
+                            int = 1 ).
+      ELSEIF ls_issue-result CS 'ERROR' OR ls_issue-prio = 0.
+        ls_color = VALUE #( col = col_negative ).
+      ELSEIF ls_issue-status = c_open OR ls_issue-status = c_warn OR ls_issue-result CS 'GO NEEDED'.
+        ls_color = VALUE #( col = col_total ).
+      ELSEIF ls_issue-status = c_done.
+        ls_color = VALUE #( col = col_positive ).
+      ENDIF.
+      IF ls_color IS NOT INITIAL.
+        <ls_row>-t_color = VALUE #( ( color = ls_color ) ).
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+
   METHOD display.
+    fill_rows( ).
     TRY.
         cl_salv_table=>factory( IMPORTING r_salv_table = mo_alv
-                                CHANGING  t_table      = mt_issues ).
+                                CHANGING  t_table      = mt_rows ).
       CATCH cx_salv_msg.
         RETURN.
     ENDTRY.
 
     mo_alv->get_functions( )->set_all( abap_true ).
+    " the verdict first: all fine (green), steps open (yellow) or errors (red) - details in the summary row
     mo_alv->get_display_settings( )->set_list_header(
-      |ABAP-PRC Installation and Repair Kit: { lines( mt_issues ) } row(s)|
-   && COND string( WHEN mv_executed = abap_true THEN ` - steps executed` ) ).
+      |ABAP Installation Kit - { mv_verdict }|
+   && COND string( WHEN mv_executed = abap_true THEN ` (steps executed)` )
+   && | - { lines( mt_issues ) } row(s)| ).
     mo_alv->get_display_settings( )->set_striped_pattern( abap_true ).
 
     DATA(lo_columns) = mo_alv->get_columns( ).
     lo_columns->set_optimize( abap_true ).
+    TRY.
+        lo_columns->set_color_column( 'T_COLOR' ).
+      CATCH cx_salv_data_error.
+    ENDTRY.
     TRY.
         DATA(lo_status) = CAST cl_salv_column_table( lo_columns->get_column( 'STATUS' ) ).
         lo_status->set_icon( abap_true ).
@@ -5895,7 +5975,7 @@ CLASS lcl_kit IMPLEMENTATION.
                         |{ <issue>-action }: { <issue>-object } { <issue>-obj_name }? Test run: { ls_test-result }|.
     CALL FUNCTION 'POPUP_TO_CONFIRM'
       EXPORTING
-        titlebar              = 'ABAP-PRC Installation and Repair Kit'
+        titlebar              = 'ABAP Installation Kit'
         text_question         = lv_question
         text_button_1         = 'Execute'
         text_button_2         = 'Cancel'
@@ -5915,6 +5995,7 @@ CLASS lcl_kit IMPLEMENTATION.
     fix( EXPORTING i_test = abap_false CHANGING cs_issue = <issue> ).
     COMMIT WORK.
     save( ).
+    fill_rows( ).
     mo_alv->refresh( ).
   ENDMETHOD.
 
