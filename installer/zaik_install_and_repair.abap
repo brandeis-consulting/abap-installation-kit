@@ -234,6 +234,7 @@ DATA gv_category TYPE c LENGTH 14.    " for S_GO
 DATA gv_repo     TYPE c LENGTH 40.    " for S_REPO (repository names of the installation descriptor)
 DATA gv_desc_url TYPE string.         " repository whose descriptor defaults are on the screen
 DATA gv_repo_key TYPE string.         " mode and URL for which the repository check boxes got defaults
+DATA gv_load     TYPE abap_bool.      " descriptor requested on the screen ("Load" or Enter)
 
 " Single source: all labels are set in INITIALIZATION (no text pool, no
 " DDIC objects needed), so the report can be copied into any system.
@@ -1232,8 +1233,9 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD screen_output.
-    " the installation descriptor of the entry repository gives the defaults - read once per URL
-    IF gv_desc_url <> p_url.
+    " the installation descriptor of the entry repository gives the defaults - read once per URL, and
+    " only when requested ("Load" or Enter): the screen starts without repositories
+    IF gv_load = abap_true AND gv_desc_url <> p_url.
       gv_desc_url = p_url.
       IF lcl_descriptor=>load( i_url = p_url i_json = p_desc ) = abap_true.
         apply_defaults( abap_true ).
@@ -1243,7 +1245,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     " repositories of the descriptor as check boxes: defaults once per mode and URL (install: the
     " required ones; uninstall: all), the labels every time
-    DATA(lt_repos) = lcl_descriptor=>gs-repositories.
+    DATA(lt_repos) = COND #( WHEN gv_load = abap_true THEN lcl_descriptor=>gs-repositories ).
     DATA(lv_repo_key) = |{ p_uninst }{ p_url }|.
     DO 8 TIMES.
       DATA(lv_index) = sy-index.
@@ -1267,7 +1269,9 @@ CLASS lcl_kit IMPLEMENTATION.
         <lv_check> = abap_true.
       ENDIF.
     ENDDO.
-    gv_repo_key = lv_repo_key.
+    IF lt_repos IS NOT INITIAL.
+      gv_repo_key = lv_repo_key.
+    ENDIF.
     " only the fields of the chosen mode; the rest with "Show advanced settings"
     " deploy mode: service binding and the package for launchpad content instead of the root package
     LOOP AT SCREEN INTO DATA(ls_screen).
@@ -1299,7 +1303,16 @@ CLASS lcl_kit IMPLEMENTATION.
     " the settings that came from the previous descriptor go as well (another project, other packages)
     IF sscrfields-ucomm = 'LOAD'.
       CLEAR: gv_desc_url, gv_repo_key, p_all, p_tplac, p_tplnac, p_man, p_mannac, p_role, p_bcat, s_pref[].
+      gv_load = abap_true.
       RETURN.
+    ELSEIF sscrfields-ucomm IS INITIAL.
+      gv_load = abap_true.    " Enter
+    ENDIF.
+    " a run needs the repositories of the descriptor on the screen (deploy mode works without)
+    " (SUBMIT and jobs pass S_REPO instead)
+    IF sscrfields-ucomm = 'ONLI' AND gv_load = abap_false AND p_depl = abap_false
+       AND sy-batch = abap_false AND sy-calld = abap_false.
+      MESSAGE `Read the installation descriptor first: button Load (or Enter)` TYPE 'E'.
     ENDIF.
     " a real run in a root package with change recording needs a request: every change is recorded
     CHECK sscrfields-ucomm = 'ONLI'.
@@ -2315,7 +2328,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `risk level harmless (SAP API CL_AUCV_TASK). A failed test is an error. Changes nothing; ` &&
                                  `details in ADT or SE80 (run the unit tests of the package).`
       WHEN 'VERIFY_ATC'     THEN `Check after a real installation (P_VERIFY): ATC with the system default check variant ` &&
-                                 `(SAP API CL_SATC_API_FACTORY) for all objects of the repository. Priority 1 findings are ` &&
+                                 `(released SAP API CL_SATC_API) for all objects of the repository. Priority 1 findings are ` &&
                                  `a warning: Standard ABAP objects checked with an ABAP Cloud variant report by design. ` &&
                                  `Changes nothing; details in the ATC result list (ADT: ATC Problems, transaction ATC).`
       WHEN 'UNINST_AUTH_KEPT' THEN `Hint only (uninstall): these authorization objects of the repository stay because a ` &&
@@ -4541,7 +4554,7 @@ CLASS lcl_kit IMPLEMENTATION.
   METHOD verify_atc.
     DATA lr_tree TYPE RANGE OF devclass.
     DATA lt_keys TYPE if_satc_object_set=>ty_object_keys.
-    DATA lt_findings TYPE scit_rest.
+    DATA lt_findings TYPE if_satc_api_result=>ty_findings.
     lr_tree = VALUE #( FOR lv_pkg IN subtree( is_repo-package ) ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
     SELECT object, obj_name, devclass FROM tadir
       WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_tree AND delflag = @space
@@ -4552,19 +4565,14 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_error) = ``.
     DATA(lv_objects) = 0.
     TRY.
-        " objects ATC cannot check (e.g. launchpad content) are left out instead of failing the run
-        cl_satc_object_set_factory=>validate_object_keys( EXPORTING i_object_keys       = lt_keys
-                                                          IMPORTING e_valid_object_keys = DATA(lt_valid) ).
-        lv_objects = lines( lt_valid ).
-        IF lt_valid IS NOT INITIAL.
-          DATA(lo_set)     = cl_satc_object_set_factory=>create_for_object_keys( lt_valid ).
-          DATA(lo_factory) = NEW cl_satc_api_factory( ).
-          DATA(lo_config)  = lo_factory->create_run_configuration(
-                                 i_object_set  = lo_set
-                                 i_description = CONV #( |ABAP Installation Kit: { is_repo-name }| ) ).
-          lo_factory->create_run_controller( lo_config )->run( IMPORTING e_result_access = DATA(lo_access) ).
-          lo_access->get_findings( IMPORTING e_findings = lt_findings ).
-        ENDIF.
+        " released ATC API: works with check variants of SCI and of type CHKV (newer releases); the
+        " object set contains the checkable objects of the list only, the variant is the system default
+        DATA(lo_api) = cl_satc_api=>create_api_factory( ).
+        DATA(lo_set) = lo_api->create_object_set_for_list( lt_keys ).
+        lv_objects = lines( lo_set->get_object_keys( ) ).
+        DATA(lo_config) = lo_api->create_run_configuration( lo_set ).
+        lo_config->set_description( CONV #( |ABAP Installation Kit: { is_repo-name }| ) ).
+        lt_findings = lo_api->create_run( lo_config )->run( )->get_findings( ).
       CATCH cx_root INTO DATA(lx_atc).
         lv_error = exception_text( lx_atc ).
     ENDTRY.
@@ -4573,18 +4581,17 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_p2) = 0.
     DATA(lv_p3) = 0.
     DATA lt_p1_objects TYPE string_table.
-    LOOP AT lt_findings INTO DATA(ls_finding) WHERE exceptn IS INITIAL.
-      CASE ls_finding-kind.
-        WHEN 'E'.
+    LOOP AT lt_findings INTO DATA(ls_finding) WHERE exemption_status = if_satc_api_result=>exemption_status-unresolved.
+      CASE ls_finding-severity.
+        WHEN if_ci_atc_check=>finding_severities-error.
           lv_p1 += 1.
-          READ TABLE lt_tadir INTO DATA(ls_object) WITH KEY object = ls_finding-objtype obj_name = ls_finding-objname.
-          IF sy-subrc = 0 AND is_standard( ls_object-devclass ) = abap_true.
+          IF is_standard( ls_finding-package ) = abap_true.
             lv_p1_std += 1.
-          ELSEIF NOT line_exists( lt_p1_objects[ table_line = CONV string( ls_finding-objname ) ] )
+          ELSEIF NOT line_exists( lt_p1_objects[ table_line = CONV string( ls_finding-object-name ) ] )
              AND lines( lt_p1_objects ) < 5.
-            APPEND CONV string( ls_finding-objname ) TO lt_p1_objects.
+            APPEND CONV string( ls_finding-object-name ) TO lt_p1_objects.
           ENDIF.
-        WHEN 'W'.
+        WHEN if_ci_atc_check=>finding_severities-warning.
           lv_p2 += 1.
         WHEN OTHERS.
           lv_p3 += 1.
