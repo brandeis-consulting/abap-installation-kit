@@ -97,14 +97,18 @@
 *&                (deleted, request cleaned up, pulled again): abapGit
 *&                sees it as missing - clear the flag
 *&  (P_UNINST)    uninstall instead: repositories in reverse order, one
-*&                step per round - UNINST_LP launchpad content of the
-*&                repository (and with P_BASIS the kit's role) first, then
+*&                step per round - UNINST_LP launchpad content and SU24
+*&                values of the repository (and with P_BASIS the kit's
+*&                role) first, then
 *&                UNINST_OBJ abapGit purge (rest via the
 *&                delete passes, ghosts incl. APIS/AUTH removed), UNINST_PKG
 *&                empty packages bottom-up (TADIR deletion flags of the open
 *&                request removed first), UNINST_REPO registration; with all
 *&                repositories also the root tree (the empty root package
 *&                stays)
+*&  UNINST_AUTH_KEPT authorization objects (and their fields) that a role
+*&                or SU24 values outside the repositories still use: they
+*&                stay, the rest of the repository is gone
 *&  REPO_I18N     only translation files (.i18n.*) differ: not importable
 *&                on every release, a pull does not change them (hint)
 *&  REPO_RELEASE  the repository contains packages for a newer release
@@ -888,6 +892,12 @@ CLASS lcl_kit DEFINITION FINAL.
     " uninstall: launchpad content and the kit's role of a repository, before its purge
     METHODS role_by_kit RETURNING VALUE(r) TYPE abap_bool.
     METHODS lp_leftovers IMPORTING i_package TYPE devclass RETURNING VALUE(r) TYPE string.
+    " SU24 applications (USOBHASH name) of the content of a package tree that have SU24 values
+    METHODS su24_leftovers IMPORTING i_package TYPE devclass RETURNING VALUE(rt) TYPE usobkey_t.
+    " authorization objects (and their fields) of a package tree that roles or SU24 values still use
+    METHODS auth_in_use IMPORTING i_package TYPE devclass
+                        EXPORTING et_objects TYPE string_table
+                                  e_users    TYPE string.
     METHODS delete_lp IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS find_content.
     METHODS refresh_caches RETURNING VALUE(r) TYPE string.
@@ -2063,8 +2073,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `repository define and the catalogs only they use (SAP launchpad API, recorded in ` &&
                                  `P_TRKORR) and - with P_BASIS ` &&
                                  `- the role P_ROLE if the kit created it (comment line), incl. user assignments and ` &&
-                                 `profile (PFCG). Runs before the purge because the deployment descriptors go with it. SU24 ` &&
-                                 `values stay (harmless, used again after a new installation). Reversible: new installation.`
+                                 `profile (PFCG), and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
+                                 `in P_TRKORR; otherwise they keep its authorization objects alive). Runs before the purge ` &&
+                                 `because the deployment descriptors go with it. Reversible: new installation.`
+      WHEN 'UNINST_AUTH_KEPT' THEN `Hint only (uninstall): these authorization objects of the repository stay because a ` &&
+                                 `role or SU24 values outside the repositories use them - deleting them would break those ` &&
+                                 `roles. They go with the next uninstall once the roles no longer use them (PFCG; the ` &&
+                                 `kit's own role P_ROLE with P_BASIS / Yes at the start). A new installation takes them over.`
       WHEN 'BASIS_FOREIGN'  THEN `Hint only: a role with the name P_ROLE exists that the kit did not create (no comment ` &&
                                  `line of the kit). The kit neither changes, assigns nor deletes it - the role ` &&
                                  `administration adds the listed technical catalog(s). Other name: P_ROLE.`
@@ -2656,6 +2671,80 @@ CLASS lcl_kit IMPLEMENTATION.
     IF p_basis = abap_true AND ls_content-catalogs IS NOT INITIAL AND role_by_kit( ) = abap_true.
       r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `, ` ) }role { p_role } (incl. assignments)|.
     ENDIF.
+    DATA(lv_su24) = lines( su24_leftovers( i_package ) ).
+    IF lv_su24 > 0.
+      r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `, ` ) }SU24 values of { lv_su24 } application(s)|.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD su24_leftovers.
+    " SU24 values that the deployment descriptors of the tree defined (written by SU24_MISSING); on
+    " uninstall they go with the launchpad content - otherwise they keep the authorization objects alive
+    content_of( EXPORTING i_root = i_package IMPORTING es_content = DATA(ls_content) ).
+    LOOP AT ls_content-su24 INTO DATA(ls_su24).
+      SELECT SINGLE h~name, h~type FROM usobhash AS h
+        INNER JOIN usobx_c AS x ON x~name = h~name AND x~type = h~type
+        WHERE h~pgmid = 'R3TR' AND h~object = @ls_su24-object AND h~obj_name = @ls_su24-name
+        INTO @DATA(ls_key).
+      IF sy-subrc = 0 AND NOT line_exists( rt[ name = ls_key-name type = ls_key-type ] ).
+        APPEND VALUE #( name = ls_key-name type = ls_key-type ) TO rt.
+      ENDIF.
+      CLEAR ls_key.
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD auth_in_use.
+    " authorization objects of the tree that a role (PFCG) or SU24 values still use cannot be deleted;
+    " their authorization fields stay with them
+    CLEAR: et_objects, e_users.
+    DATA lr_tree TYPE RANGE OF devclass.
+    lr_tree = VALUE #( FOR lv_tree IN subtree( i_package ) ( sign = 'I' option = 'EQ' low = lv_tree ) ).
+    CHECK lr_tree IS NOT INITIAL.
+    SELECT object, obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object IN ('SUSO', 'AUTH') AND devclass IN @lr_tree
+      INTO TABLE @DATA(lt_tadir).
+    DATA lt_users  TYPE string_table.
+    DATA lt_apps   TYPE string_table.
+    DATA lt_fields TYPE string_table.
+    LOOP AT lt_tadir INTO DATA(ls_suso) WHERE object = 'SUSO'.
+      DATA(lv_object) = CONV xuobject( ls_suso-obj_name ).
+      SELECT DISTINCT agr_name FROM agr_1251 WHERE object = @lv_object AND deleted = @space
+        INTO TABLE @DATA(lt_roles).
+      SELECT DISTINCT name FROM usobx_c WHERE object = @lv_object INTO TABLE @DATA(lt_su24).
+      CHECK lt_roles IS NOT INITIAL OR lt_su24 IS NOT INITIAL.
+      APPEND |{ ls_suso-obj_name }| TO et_objects.
+      LOOP AT lt_roles INTO DATA(lv_role).
+        DATA(lv_user) = |role { lv_role-agr_name }|.
+        IF NOT line_exists( lt_users[ table_line = lv_user ] ).
+          APPEND lv_user TO lt_users.
+        ENDIF.
+      ENDLOOP.
+      LOOP AT lt_su24 INTO DATA(lv_app).
+        IF NOT line_exists( lt_apps[ table_line = lv_app-name ] ).
+          APPEND |{ lv_app-name }| TO lt_apps.
+        ENDIF.
+      ENDLOOP.
+      SELECT SINGLE * FROM tobj WHERE objct = @lv_object INTO @DATA(ls_tobj).
+      DO 10 TIMES.
+        DATA(lv_component) = |FIEL{ sy-index }|.
+        ASSIGN COMPONENT lv_component OF STRUCTURE ls_tobj TO FIELD-SYMBOL(<lv_field>).
+        IF sy-subrc = 0 AND <lv_field> IS NOT INITIAL.
+          APPEND |{ <lv_field> }| TO lt_fields.
+        ENDIF.
+      ENDDO.
+      CLEAR ls_tobj.
+    ENDLOOP.
+    LOOP AT lt_tadir INTO DATA(ls_auth) WHERE object = 'AUTH'.
+      IF line_exists( lt_fields[ table_line = ls_auth-obj_name ] ).
+        APPEND |{ ls_auth-obj_name }| TO et_objects.
+      ENDIF.
+    ENDLOOP.
+    IF lt_apps IS NOT INITIAL.
+      APPEND |SU24 values of { lines( lt_apps ) } application(s) outside the repositories| TO lt_users.
+    ENDIF.
+    e_users = concat_lines_of( table = lt_users sep = `, ` ).
   ENDMETHOD.
 
 
@@ -2665,7 +2754,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_package) = CONV devclass( i_name ).
     DATA(lv_before) = lp_leftovers( lv_package ).
     IF i_test = abap_true.
-      r = |Delete { lv_before } (launchpad API, PFCG), record in { p_trkorr }|.
+      r = |Delete { lv_before } (launchpad API, PFCG, SU24 API), record in { p_trkorr }|.
       RETURN.
     ENDIF.
     content_of( EXPORTING i_root = lv_package IMPORTING es_content = DATA(ls_content) ).
@@ -2689,6 +2778,22 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDTRY.
       CLEAR lv_app_id.
     ENDLOOP.
+
+    " SU24 values of the applications (SU24 API, recorded in P_TRKORR like their creation)
+    DATA(lt_su24) = su24_leftovers( lv_package ).
+    IF lt_su24 IS NOT INITIAL.
+      TRY.
+          DATA(lo_su24) = NEW cl_su2x_api( id_silent = abap_true id_trkorr_su24 = p_trkorr ).
+          LOOP AT lt_su24 INTO DATA(ls_su24_key).
+            LOOP AT lo_su24->su2x_delete_appl_su24( ls_su24_key ) INTO DATA(ls_su24_log) WHERE type CA 'EAX'.
+              lv_errors = |{ lv_errors } / SU24 { ls_su24_key-name }: { ls_su24_log-message }|.
+            ENDLOOP.
+          ENDLOOP.
+          COMMIT WORK.
+        CATCH cx_root INTO DATA(lx_su24).
+          lv_errors = |{ lv_errors } / SU24: { exception_text( lx_su24 ) }|.
+      ENDTRY.
+    ENDIF.
 
     IF p_basis = abap_true AND ls_content-catalogs IS NOT INITIAL AND role_by_kit( ) = abap_true.
       DATA lv_role_error TYPE c LENGTH 1.
@@ -5327,6 +5432,19 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       DATA(lv_objects)  = COND i( WHEN lv_exists = abap_true THEN lines( release_content( ls_repo-package ) ) ).
       DATA(lv_packages) = COND i( WHEN lv_exists = abap_true THEN lines( subtree( ls_repo-package ) ) ).
+      " only authorization objects left that roles still use: they stay (deleting them is refused
+      " and would break the roles); the repository counts as uninstalled
+      IF lv_objects > 0.
+        auth_in_use( EXPORTING i_package  = ls_repo-package
+                     IMPORTING et_objects = DATA(lt_auth_kept) e_users = DATA(lv_auth_users) ).
+        IF lt_auth_kept IS NOT INITIAL AND lv_objects <= lines( lt_auth_kept ).
+          add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_AUTH_KEPT' i_object = 'DEVC' i_name = lv_name
+               i_warn = abap_true
+               i_info = |{ ls_repo-name }: { concat_lines_of( table = lt_auth_kept sep = `, ` ) } stay, used by | &&
+                        |{ lv_auth_users } - the rest of the repository is gone| ).
+          CONTINUE.
+        ENDIF.
+      ENDIF.
       IF lv_objects > 0 OR ( lv_registered = abap_true AND lv_packages > 0 ).
         add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_OBJ' i_object = 'DEVC' i_name = lv_name
              i_info = |{ ls_repo-name }: { lv_objects } object(s) in { lv_packages } package(s) - deleted with their data|
@@ -5351,6 +5469,11 @@ CLASS lcl_kit IMPLEMENTATION.
     CHECK package_exists( p_all ) = abap_true.
     DATA(lv_root_objects)  = lines( release_content( p_all ) ).
     DATA(lv_root_packages) = lines( subtree( p_all ) ) - 1.
+    " authorization objects kept for roles (UNINST_AUTH_KEPT) stay with their packages
+    auth_in_use( EXPORTING i_package = p_all IMPORTING et_objects = DATA(lt_root_kept) ).
+    IF lt_root_kept IS NOT INITIAL AND lv_root_objects <= lines( lt_root_kept ).
+      RETURN.
+    ENDIF.
     IF lv_root_objects > 0.
       add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_OBJ' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = |Root tree: { lv_root_objects } object(s) outside the repositories (manual content)|
