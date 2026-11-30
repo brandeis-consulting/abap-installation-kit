@@ -1090,6 +1090,8 @@ CLASS lcl_kit DEFINITION FINAL.
                          RETURNING VALUE(r) TYPE abap_bool.
     METHODS all_selected RETURNING VALUE(r) TYPE abap_bool.
     METHODS add_summary.
+    " plan block at the top (read only): repositories, catalogs, apps and job catalogs with their state
+    METHODS add_plan.
     " installation via the abapGit API
     METHODS repo_catalog RETURNING VALUE(rt) TYPE tt_repo.
     " check after a real installation (P_VERIFY): unit tests and ATC per repository
@@ -1610,6 +1612,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDLOOP.
 
     verify( ).
+    add_plan( ).
     add_summary( ).
     save( ).
     IF p_nodisp = abap_false.
@@ -1765,7 +1768,8 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_hint)  = 0.
     DATA(lv_ok)    = 0.
     DATA(lv_warn)  = 0.
-    LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
+    LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'
+                                            AND category NP 'PLAN_*'.
       IF ls_issue-result CS 'GO NEEDED'.
         lv_go += 1.
       ELSEIF is_error( ls_issue ) = abap_true.
@@ -1804,6 +1808,87 @@ CLASS lcl_kit IMPLEMENTATION.
                            |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }; | &&
                            |repositories { concat_lines_of( table = mt_repo_sel sep = `, ` ) }| )
            TO mt_issues.
+  ENDMETHOD.
+
+
+  METHOD add_plan.
+    " "found everything, this is what it is": repositories, catalogs, apps and job catalogs of the
+    " installation with their state at the end of the run - green check = as the mode wants it
+    " (install: there, uninstall: gone). Built at the end: a new installation has the deployment
+    " descriptors only after the pull; an uninstall read them before it deleted anything
+    CHECK p_depl = abap_false AND lcl_descriptor=>gs-repositories IS NOT INITIAL.
+    read_descriptors( ).
+    DATA(lv_want) = xsdbool( p_uninst = abap_false ).
+    DATA lt_plan TYPE tt_issue.
+    LOOP AT repo_catalog( ) INTO DATA(ls_repo).
+      DATA(lv_installed) = xsdbool( package_exists( ls_repo-package ) = abap_true
+                                    AND repo_registered( ls_repo-package ) = abap_true ).
+      APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_REPO' object = 'DEVC' obj_name = ls_repo-package
+                      status = COND #( WHEN ls_repo-selected = abap_true AND lv_installed = lv_want THEN c_ok
+                                       ELSE c_hint )
+                      info = |{ ls_repo-name } ({ COND string( WHEN ls_repo-optional = abap_true THEN `optional`
+                                                              ELSE `required` ) }| &&
+                             |{ COND string( WHEN ls_repo-selected = abap_false THEN `, not selected` ) }): | &&
+                             |{ ls_repo-url } - { COND string( WHEN lv_installed = abap_true THEN `installed`
+                                                                ELSE `not installed` ) }| ) TO lt_plan.
+    ENDLOOP.
+    LOOP AT lcl_descriptor=>gs-launchpad-catalogs INTO DATA(ls_catalog).
+      SELECT SINGLE @abap_true FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_catalog).
+      DATA(lv_cat_exists) = xsdbool( sy-subrc = 0 ).
+      APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_CATALOG' object = 'UIAC' obj_name = ls_catalog-id
+                      status = COND #( WHEN lv_cat_exists = lv_want THEN c_ok ELSE c_hint )
+                      info = |Catalog { ls_catalog-id } "{ VALUE #( ls_catalog-titles[ 1 ]-title OPTIONAL ) }": | &&
+                             |{ COND string( WHEN lv_cat_exists = abap_true THEN `exists` ELSE `missing` ) }| ) TO lt_plan.
+      CLEAR lv_catalog.
+    ENDLOOP.
+    LOOP AT mt_descriptors INTO DATA(ls_desc).
+      DATA(ls_su24) = ls_desc-descriptor-su24.
+      DATA(lv_objects) = concat_lines_of( table = VALUE string_table( FOR ls_auth IN ls_su24-authorizations
+                                                                      ( ls_auth-object ) ) sep = `, ` ).
+      SELECT SINGLE @abap_true FROM usobhash AS h
+        INNER JOIN usobx_c AS x ON x~name = h~name AND x~type = h~type
+        WHERE h~pgmid = 'R3TR' AND h~object = @ls_su24-object AND h~obj_name = @ls_su24-name
+        INTO @DATA(lv_su24).
+      DATA(lv_su24_exists) = xsdbool( sy-subrc = 0 ).
+      DATA(lv_su24_text) = COND string( WHEN ls_su24-object IS INITIAL THEN `no SU24 values`
+                                        ELSE |SU24 { lv_objects } { COND string( WHEN lv_su24_exists = abap_true
+                                                                                 THEN `exist` ELSE `missing` ) }| ).
+      DATA(lv_su24_ok) = xsdbool( ls_su24-object IS INITIAL OR lv_su24_exists = lv_want ).
+      DATA(ls_app) = ls_desc-descriptor-launchpad_app.
+      IF ls_app-semantic_object IS NOT INITIAL.
+        SELECT SINGLE @abap_true FROM sui_tm_mm_app
+          WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
+          INTO @DATA(lv_app).
+        DATA(lv_app_exists) = xsdbool( sy-subrc = 0 ).
+        DATA(ls_text) = VALUE #( ls_app-texts[ langu = CONV string( sy-langu ) ]
+                                 DEFAULT VALUE #( ls_app-texts[ 1 ] OPTIONAL ) ).
+        APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_APP' object = ls_desc-object obj_name = ls_desc-obj_name
+                        status = COND #( WHEN lv_app_exists = lv_want AND lv_su24_ok = abap_true THEN c_ok ELSE c_hint )
+                        info = |App "{ ls_text-title }{ COND string( WHEN ls_text-subtitle IS NOT INITIAL
+                                                                      THEN | - { ls_text-subtitle }| ) }" | &&
+                               |({ ls_app-ui5_app_id }): BSP { ls_app-bsp }, { ls_app-semantic_object }-| &&
+                               |{ ls_app-action } in { ls_app-catalog }; launchpad app | &&
+                               |{ COND string( WHEN lv_app_exists = abap_true THEN `exists` ELSE `missing` ) }, | &&
+                               lv_su24_text ) TO lt_plan.
+        CLEAR lv_app.
+      ELSE.
+        APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_JOB' object = ls_desc-object obj_name = ls_desc-obj_name
+                        status = COND #( WHEN lv_su24_ok = abap_true THEN c_ok ELSE c_hint )
+                        info = |Job catalog { ls_desc-obj_name }: { lv_su24_text }| ) TO lt_plan.
+      ENDIF.
+      CLEAR lv_su24.
+    ENDLOOP.
+    IF mt_descriptors IS INITIAL.
+      APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_APP' object = 'DEVC' obj_name = p_all status = c_hint
+                      info = COND #( WHEN p_uninst = abap_true
+                                       THEN `Apps and job catalogs: none found (no deployment descriptors installed)`
+                                     ELSE `Apps and job catalogs: none known yet - their deployment descriptors come ` &&
+                                          `with the repositories (shown after the pull)` ) ) TO lt_plan.
+    ENDIF.
+    LOOP AT lt_plan ASSIGNING FIELD-SYMBOL(<ls_plan>).
+      <ls_plan>-explain = explain( <ls_plan>-category ).
+    ENDLOOP.
+    INSERT LINES OF lt_plan INTO mt_issues INDEX 1.
   ENDMETHOD.
 
 
@@ -2088,6 +2173,16 @@ CLASS lcl_kit IMPLEMENTATION.
     " one text per category for human and AI alike: what the repair does, how it reaches a
     " transport landscape, its long-term effect and whether it can be undone
     r = SWITCH #( i_category
+      WHEN 'PLAN_REPO'      THEN `Plan (read only): a repository of the installation descriptor - URL, package, whether ` &&
+                                 `it is selected and installed. Changes nothing.`
+      WHEN 'PLAN_CATALOG'   THEN `Plan (read only): a technical launchpad catalog of the installation descriptor and ` &&
+                                 `whether it exists. Changes nothing.`
+      WHEN 'PLAN_APP'       THEN `Plan (read only): an app from its deployment descriptor (service binding) - UI5 app, ` &&
+                                 `BSP, semantic object and action, catalog, SU24 objects - and whether launchpad app and ` &&
+                                 `SU24 values exist. Changes nothing; the steps are LP_APP and SU24_MISSING (install) or ` &&
+                                 `UNINST_LP (uninstall).`
+      WHEN 'PLAN_JOB'       THEN `Plan (read only): a job catalog from its deployment descriptor - SU24 objects and ` &&
+                                 `whether the SU24 values exist. Changes nothing.`
       WHEN 'NO_DESCRIPTOR'  THEN `Hint only: the installation descriptor (installer/installation-descriptor.json of the entry ` &&
                                  `repository, branch main) could not be read or is invalid - nothing was checked ` &&
                                  `(deploy one app: only a missing catalog cannot be created). ` &&
