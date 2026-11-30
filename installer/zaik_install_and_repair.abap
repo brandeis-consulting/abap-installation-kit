@@ -140,7 +140,8 @@
 *&
 *& Git problems (caused by partial or failed pulls):
 *&  ORPHAN_TADIR  TADIR entry without object (SMIM without MIME folder,
-*&                DCLS without source, package without TDEVC, ...)
+*&                DCLS without source, package without TDEVC, SOTR
+*&                without OTR texts, ...)
 *&  DRAFT_NOTADIR source without TADIR (e.g. MDE that ADT cannot delete)
 *&  NO_PACKAGE    TADIR entry without valid package
 *&  LANG_DASH     ABAP language version '-' (abapGit setting "Ignore")
@@ -1846,7 +1847,11 @@ CLASS lcl_kit IMPLEMENTATION.
       ( object = 'ENHS' table = 'ENHSPOTHEADER'    field = 'ENHSPOT' )
       ( object = 'AUTH' table = 'AUTHX'            field = 'FIELDNAME' )
       ( object = 'SAJC' table = 'APJ_W_JCE_ROOT'   field = 'JOB_CATALOG_ENTRY_NAME' )
-      ( object = 'SAJT' table = 'APJ_W_JT_ROOT'    field = 'JOB_TEMPLATE_NAME' ) ).
+      ( object = 'SAJT' table = 'APJ_W_JT_ROOT'    field = 'JOB_TEMPLATE_NAME' )
+      " OTR texts: TADIR name = package. A pull into a Standard ABAP package can leave an
+      " entry without texts that abapGit never deletes (uninstall stops with objects left)
+      ( object = 'SOTR' table = 'SOTR_HEAD'        field = 'PAKET' )
+      ( object = 'SOTU' table = 'SOTR_HEADU'       field = 'PAKET' ) ).
   ENDMETHOD.
 
 
@@ -3904,6 +3909,17 @@ CLASS lcl_kit IMPLEMENTATION.
         OTHERS                 = 1 ).
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
       r = |{ lv_prefix }ERROR create: { last_message( ) }|.
+      RETURN.
+    ENDIF.
+    " the factory takes the language version of the parent (a Standard ABAP package below an
+    " ABAP Cloud parent becomes ABAP Cloud): set it explicitly via its sign, as abapGit does
+    ls_data-packkind = ls_attr-package_kind.
+    lo_package->set_all_attributes( EXPORTING  i_package_data = ls_data
+                                               i_data_sign    = VALUE scompksign( packkind = abap_true )
+                                    EXCEPTIONS OTHERS         = 1 ).
+    IF sy-subrc <> 0.
+      r = |{ lv_prefix }ERROR language version: { last_message( ) }|.
+      lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
       RETURN.
     ENDIF.
     lo_package->save( EXPORTING  i_transport_request = p_trkorr
