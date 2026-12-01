@@ -37,7 +37,8 @@ settings come from the installation descriptor (and can be passed with `SUBMIT`,
    repository below it (required ones are always installed; check optional ones like the demos).
 3. **Mode:** **Install, update or repair**.
 4. **Execution – Record changes in request:** a workbench request. Packages, pulls, activation, launchpad content
-   and SU24 values all go into it, so a transport landscape gets the same state.
+   and SU24 values all go into it, so a transport landscape gets the same state. If a package of the root tree
+   records changes, a real run without request stops before changing anything (`NO_REQUEST`).
 5. **Test run only** checked, F8. The result list starts with a plan (repositories, catalogs, apps, job
    catalogs) and shows every step: what it would do, whether it is critical, reversible and transported
    (column EXPLAIN).
@@ -82,7 +83,10 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
    - `rootPackage`; the kit creates the package of every repository and the packages for Fiori and authorization content below
      it. `packages` (parent and `languageVersion` `abapCloud` / `standardAbap`) lists only packages whose ABAP
      language version differs from their parent – abapGit would create them with the parent's version (ABAP-PRC:
-     the `_NAC` packages with Standard ABAP below ABAP Cloud). The kit creates them before the pull. New packages take software
+     the `_NAC` packages with Standard ABAP below ABAP Cloud). The kit creates them before the pull; it never lets
+     abapGit create a repository package (abapGit would create it without parent in component `HOME`). A package
+     of the structure found without parent is moved below its parent (`PKG_PARENT`; `PKG_REPARENT`, critical,
+     when it hangs below another one). New packages take software
      component and transport layer from the root package (Standard ABAP: `HOME` if the root's component allows
      ABAP Cloud only). Optional `templates` (one package per language version) override that.
    - `fioriAuthContent` (`abapCloud`, `standardAbap`): packages for the Fiori and authorization content that is
@@ -90,6 +94,8 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
      repository packages, otherwise abapGit would try to delete the content on every pull. The kit moves such
      content found elsewhere in the root tree there (`FIORI_AUTH`) and offers to delete packages that are empty
      and no longer needed afterwards (`PKG_OBSOLETE`, critical). The earlier key `manualContent` is still read.
+     Without this key the kit stops when such content lies in a repository package (`FAC_MISSING`: the next pull
+     would try to delete it and fail) and warns when the repositories contain service bindings.
    - `repositories` in installation order with `optional` and `dependsOn`; `launchpad` catalogs (and optionally
      role and business catalog for the Basis steps). No name patterns: the kit takes the project's object
      names from the file lists of the repositories.

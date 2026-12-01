@@ -73,10 +73,22 @@
 *&  ROOT_LANG     root package is not ABAP for Cloud Development (hint:
 *&                the package API cannot change the language version)
 *&  ABAPGIT_ABSENT abapGit developer version not installed
+*&  NO_REQUEST    real run without P_TRKORR, but a package of the root
+*&                tree records changes (new packages inherit the root's
+*&                recording): stop before anything is changed
+*&  FAC_MISSING   Fiori and authorization content (G4BA, SUSH, ...) in a
+*&                repository tree and no package for it in the descriptor
+*&                (fioriAuthContent): abapGit would delete it on the next
+*&                pull, the deletion fails and the whole pull stops
 *& Prio 1 - packages (only the tree below the root package):
 *&  PKG_MISSING   package of the descriptor structure missing: created
 *&                via CL_PACKAGE_FACTORY with the language version of the
 *&                descriptor, recorded in P_TRKORR
+*&  PKG_PARENT    package of the descriptor structure (e.g. a repository
+*&                package created by abapGit) without parent: moved below
+*&                its parent with component and transport layer by rule
+*&                (package API, recorded in P_TRKORR); PKG_REPARENT, when
+*&                it has another parent: the same, CRITICAL
 *&  PKG_ATTR      software component, transport layer and change
 *&                recording differ from the template of the same language
 *&                version (P_TPLAC / P_TPLNAC, they differ per system);
@@ -921,6 +933,7 @@ CLASS lcl_kit DEFINITION FINAL.
                         RETURNING VALUE(rt) TYPE tt_names.
     METHODS has_blocking RETURNING VALUE(r) TYPE abap_bool.
     METHODS check_root.
+    METHODS find_fac_missing.
     METHODS add IMPORTING i_prio     TYPE i DEFAULT 3
                           i_kind     TYPE string
                           i_category TYPE csequence
@@ -1013,12 +1026,15 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS language_of IMPORTING i_devclass TYPE devclass RETURNING VALUE(r) TYPE char1.
     METHODS is_standard IMPORTING i_devclass TYPE devclass RETURNING VALUE(r) TYPE abap_bool.
     METHODS target_attributes IMPORTING i_devclass TYPE devclass
+                                        i_like     TYPE devclass OPTIONAL
                               EXPORTING e_source   TYPE string
                                         es_attr    TYPE ty_pkg.
     " change recording of the whole tree (abapGit refuses a repository mixing recording and local)
     METHODS tree_recording RETURNING VALUE(r) TYPE tdevc-korrflag.
     METHODS create_package IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool
                            RETURNING VALUE(r) TYPE string.
+    METHODS set_package_parent IMPORTING i_name TYPE sobj_name i_parent TYPE devclass i_test TYPE abap_bool
+                               RETURNING VALUE(r) TYPE string.
     METHODS find_record_packages.
     METHODS create_record_package IMPORTING i_name TYPE sobj_name i_repo TYPE devclass i_test TYPE abap_bool
                                   RETURNING VALUE(r) TYPE string.
@@ -1914,7 +1930,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     " deterministic order: precondition, packages, repositories in catalog order (tools, core,
     " demos, tests), activation - then everything else
-    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `FIORI_AUTH` ) ( `PKG_OBSOLETE` )
+    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_PARENT` ) ( `PKG_REPARENT` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `FIORI_AUTH` ) ( `PKG_OBSOLETE` )
                                          ( `TADIR_DELFLAG` ) ( `TADIR_STALE` ) ( `REPO_MISSING` ) ( `REPO_RELEASE` ) ( `RELEASE_OBJ` )
                                          ( `REPO_PULL` ) ( `INACTIVE` ) ).
     LOOP AT lt_order INTO DATA(lv_category).
@@ -2115,7 +2131,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " critical = no official API for the change, data is deleted, or uninstall
     r = xsdbool( i_category = 'LANG_DASH' OR i_category = 'DRAFT_NOTADIR' OR i_category = 'G4BA_NOHASH'
               OR i_category = 'RELEASE_OBJ' OR i_category = 'TADIR_DELFLAG' OR i_category CP 'UNINST_*'
-              OR i_category = 'PKG_OBSOLETE' ).
+              OR i_category = 'PKG_OBSOLETE' OR i_category = 'PKG_REPARENT' ).
   ENDMETHOD.
 
 
@@ -2144,6 +2160,25 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'PKG_MISSING'    THEN `Creates the package via the package API with the language version of the installation ` &&
                                  `descriptor and component and transport layer of the template; recorded in ` &&
                                  `P_TRKORR. Long-term: the repositories are pulled into it. Reversible: delete the empty package.`
+      WHEN 'NO_REQUEST' THEN `Stops the real run before anything changes: packages of the root tree record changes, ` &&
+                                 `so every step needs a request. Without one the package API and abapGit fail late with ` &&
+                                 `misleading messages ("already exists in the buffer") and abapGit creates missing ` &&
+                                 `packages itself (without parent, component HOME). Enter a workbench request in P_TRKORR.`
+      WHEN 'FAC_MISSING'    THEN `Stops the run: Fiori and authorization content (service group G4BA, SU22 values SUSH, ` &&
+                                 `catalog, app) lies in a repository package, and the installation descriptor names no ` &&
+                                 `package for it ("fioriAuthContent": {"abapCloud": ..., "standardAbap": ...}). abapGit ` &&
+                                 `would delete the content on the next pull; the deletion fails and the whole pull stops. ` &&
+                                 `Add fioriAuthContent to the descriptor (packages outside the repositories) - the kit ` &&
+                                 `then moves the content there (FIORI_AUTH). As warning (no stop): the repositories ` &&
+                                 `contain service bindings, whose publishing creates such content.`
+      WHEN 'PKG_PARENT'     THEN `Moves a package of the descriptor structure that has no parent (e.g. a repository ` &&
+                                 `package abapGit created itself) below its parent via the package API, with component and ` &&
+                                 `transport layer by rule (template, else the parent) and change recording as the root; ` &&
+                                 `recorded in P_TRKORR. Long-term: ABAP Cloud objects of the project may use each other ` &&
+                                 `(same component). Reversible in SE21/ADT. The language version cannot change (PKG_LANG).`
+      WHEN 'PKG_REPARENT'   THEN `CRITICAL: like PKG_PARENT, but the package hangs below another parent today - it may ` &&
+                                 `belong to something else. Moves it below the parent of the installation descriptor ` &&
+                                 `(package API, recorded in P_TRKORR). Reversible in SE21/ADT.`
       WHEN 'PKG_ATTR'       THEN `Sets software component, transport layer and change recording via the package API ` &&
                                  `(IF_PACKAGE->SET_ALL_ATTRIBUTES); recorded in P_TRKORR, so the follow-on systems get ` &&
                                  `the same attributes. Long-term: decides where changes are transported. Reversible in ` &&
@@ -3850,13 +3885,77 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD check_root.
     SELECT SINGLE package_kind FROM tdevc WHERE devclass = @p_all INTO @DATA(lv_kind).
-    IF sy-subrc <> 0.
+    DATA(lv_root_exists) = xsdbool( sy-subrc = 0 ).
+    IF lv_root_exists = abap_false.
       add( i_prio = 0 i_kind = c_struct i_category = 'ROOT_MISSING' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = |Root package { p_all } does not exist: create it (ABAP for Cloud Development), then run the report again| ).
     ELSEIF lv_kind <> '5'.
       add( i_prio = 0 i_kind = c_struct i_category = 'ROOT_LANG' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = |Root package { p_all } is not ABAP for Cloud Development ('{ lv_kind }'): new subpackages | &&
                     |inherit it - create it again as ABAP for Cloud Development while it is empty| ).
+    ENDIF.
+    " a real run records every change: without a request the package API and abapGit fail later with
+    " misleading messages ("already exists in the buffer") and abapGit creates missing packages itself
+    " (without parent, component HOME). Any recording package of the tree counts - new packages
+    " inherit the recording of the root
+    IF p_test = abap_false AND p_trkorr IS INITIAL AND lv_root_exists = abap_true.
+      DATA lr_tree TYPE RANGE OF devclass.
+      lr_tree = VALUE #( FOR lv_pack IN root_tree( ) ( sign = 'I' option = 'EQ' low = lv_pack ) ).
+      SELECT devclass FROM tdevc WHERE devclass IN @lr_tree AND korrflag = @abap_true
+        INTO TABLE @DATA(lt_recording) UP TO 3 ROWS.
+      IF lt_recording IS NOT INITIAL.
+        add( i_prio = 0 i_kind = c_struct i_category = 'NO_REQUEST' i_object = 'DEVC' i_name = CONV #( p_all )
+             i_info = |Package { lt_recording[ 1 ]-devclass } records changes: enter a workbench request in P_TRKORR | &&
+                      |(field "Record changes in request") or start a test run| ).
+      ENDIF.
+    ENDIF.
+    find_fac_missing( ).
+  ENDMETHOD.
+
+
+  METHOD find_fac_missing.
+    " Fiori and authorization content in a repository tree needs a package outside the repositories
+    " (FIORI_AUTH moves it there). Without one in the descriptor abapGit tries to delete the content
+    " on the next pull, the deletion fails and the whole pull stops - stop before
+    CHECK p_fac IS INITIAL OR p_facnac IS INITIAL.
+    DATA lr_repo_tree TYPE RANGE OF devclass.
+    LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL.
+      lr_repo_tree = VALUE #( BASE lr_repo_tree FOR lv_sub IN subtree( CONV #( ls_repo-package ) )
+                              ( sign = 'I' option = 'EQ' low = lv_sub ) ).
+    ENDLOOP.
+    CHECK lr_repo_tree IS NOT INITIAL.
+    " UIAD: a project may deliver launchpad apps by abapGit (as FIND_FIORI_AUTH)
+    SELECT object, obj_name, devclass FROM tadir
+      WHERE pgmid = 'R3TR' AND object IN ('G4BA','SUSH','UIAC','NONT','RONT')
+        AND devclass IN @lr_repo_tree AND delflag = @space
+      INTO TABLE @DATA(lt_objects).
+    DATA(lv_count) = 0.
+    DATA(lv_list)  = ``.
+    LOOP AT lt_objects INTO DATA(ls_object).
+      CHECK fac_target( ls_object-devclass ) IS INITIAL.
+      lv_count += 1.
+      IF lv_count <= 5.
+        lv_list = |{ lv_list } { ls_object-object } { ls_object-obj_name }|.
+      ENDIF.
+    ENDLOOP.
+    IF lv_count > 0.
+      add( i_prio = 0 i_kind = c_struct i_category = 'FAC_MISSING' i_object = 'DEVC' i_name = CONV #( p_all )
+           i_info = |{ lv_count } Fiori and authorization object(s) in repository packages:{ lv_list }| &&
+                    |{ COND string( WHEN lv_count > 5 THEN ` ...` ) } - the installation descriptor names no | &&
+                    |package for them (fioriAuthContent): the next pull would try to delete them and stop| ).
+      RETURN.
+    ENDIF.
+    " nothing there yet, but publishing a service binding of the repositories creates it
+    CHECK p_fac IS INITIAL AND p_facnac IS INITIAL.
+    SELECT SINGLE obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object = 'SRVB' AND devclass IN @lr_repo_tree AND delflag = @space
+      INTO @DATA(lv_srvb).
+    IF sy-subrc = 0.
+      add( i_prio = 1 i_kind = c_struct i_category = 'FAC_MISSING' i_object = 'SRVB' i_name = lv_srvb
+           i_warn = abap_true
+           i_info = |The repositories contain service bindings (e.g. { lv_srvb }), the installation descriptor | &&
+                    |names no package for Fiori and authorization content (fioriAuthContent): publishing creates | &&
+                    |service groups and SU22 values in the repository packages, the next pull stops on them| ).
     ENDIF.
     IF repo_selected( ) = abap_true AND abapgit_installed( ) = abap_false.
       add( i_prio = 0 i_kind = c_install i_category = 'ABAPGIT_ABSENT' i_object = 'CLAS'
@@ -4065,10 +4164,11 @@ CLASS lcl_kit IMPLEMENTATION.
     ELSE.
       " no template (or the template itself): keep component and transport layer; a package
       " that does not exist yet (e.g. after an uninstall the templates are gone too) takes
-      " them from the root package
-      SELECT SINGLE dlvunit, pdevclass FROM tdevc WHERE devclass = @i_devclass
+      " them from the root package, a package that moves to a new parent (I_LIKE) from that one
+      SELECT SINGLE dlvunit, pdevclass FROM tdevc
+        WHERE devclass = @( COND devclass( WHEN i_like IS NOT INITIAL THEN i_like ELSE i_devclass ) )
         INTO CORRESPONDING FIELDS OF @es_attr.
-      e_source = `rule`.
+      e_source = COND #( WHEN i_like IS NOT INITIAL THEN |rule, parent { i_like }| ELSE `rule` ).
       IF sy-subrc <> 0.
         SELECT SINGLE dlvunit, pdevclass FROM tdevc WHERE devclass = @p_all
           INTO CORRESPONDING FIELDS OF @es_attr.
@@ -4099,7 +4199,21 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD find_missing_packages.
     LOOP AT expected_packages( ) INTO DATA(ls_exp).
-      CHECK package_exists( ls_exp-devclass ) = abap_false.
+      " exists, but not where the descriptor wants it - e.g. a repository package that abapGit
+      " created itself (no parent, component HOME) when the kit could not create it first
+      SELECT SINGLE parentcl FROM tdevc WHERE devclass = @ls_exp-devclass INTO @DATA(lv_parent_now).
+      IF sy-subrc = 0.
+        IF lv_parent_now <> ls_exp-parentcl AND ls_exp-parentcl IS NOT INITIAL.
+          add( i_prio = 1 i_kind = c_struct i_category = COND ty_category( WHEN lv_parent_now IS INITIAL THEN 'PKG_PARENT'
+                                                                  ELSE 'PKG_REPARENT' )
+               i_object = 'DEVC' i_name = CONV #( ls_exp-devclass ) i_devclass = ls_exp-parentcl
+               i_info = |Package { ls_exp-devclass } is { COND string( WHEN lv_parent_now IS INITIAL THEN `without parent`
+                                                                      ELSE |below { lv_parent_now }| ) }, | &&
+                        |the installation descriptor expects it below { ls_exp-parentcl }|
+               i_action = |Move below { ls_exp-parentcl } (package API)| ).
+        ENDIF.
+        CONTINUE.
+      ENDIF.
       add( i_prio = 1 i_kind = c_struct i_category = 'PKG_MISSING' i_object = 'DEVC'
            i_name = CONV #( ls_exp-devclass ) i_devclass = ls_exp-parentcl
            i_info = |Package of the descriptor structure missing { COND string( WHEN ls_exp-parentcl IS INITIAL
@@ -4271,6 +4385,74 @@ CLASS lcl_kit IMPLEMENTATION.
     r = |{ lv_prefix }Created ({ COND string( WHEN ls_attr-package_kind = space THEN `Standard ABAP`
                                               ELSE `ABAP Cloud` ) }, component { ls_attr-dlvunit }), | &&
         |recorded in { COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }|.
+  ENDMETHOD.
+
+
+  METHOD set_package_parent.
+    " package API (like SE21/ADT): parent from the installation descriptor, component and transport
+    " layer by rule (as PKG_ATTR), change recording as the root; SAVE with P_TRKORR records R3TR DEVC.
+    " The language version cannot be changed by API - a difference stays as hint PKG_LANG
+    DATA lo_package TYPE REF TO if_package.
+    DATA(lv_pack) = CONV devclass( i_name ).
+    IF package_exists( i_parent ) = abap_false.
+      r = COND #( WHEN i_test = abap_true THEN |Move below { i_parent } (created before in the same run, PKG_MISSING)|
+                  ELSE |ERROR: parent { i_parent } does not exist| ).
+      RETURN.
+    ENDIF.
+    target_attributes( EXPORTING i_devclass = lv_pack i_like = i_parent
+                       IMPORTING e_source = DATA(lv_source) es_attr = DATA(ls_attr) ).
+    IF i_test = abap_true.
+      r = |Package API: parent { i_parent }, component { ls_attr-dlvunit }, transport layer '{ ls_attr-pdevclass }' | &&
+          |({ lv_source }){ COND string( WHEN p_trkorr IS NOT INITIAL THEN |, recorded in { p_trkorr }| ) }|.
+      RETURN.
+    ENDIF.
+    " fresh from the database; a package an earlier step of this run left changed in the buffer of
+    " the package API (PAK 141 "already changed in the buffer") is taken from there
+    cl_package_factory=>load_package( EXPORTING  i_package_name = lv_pack
+                                                 i_force_reload = abap_true
+                                      IMPORTING  e_package      = lo_package
+                                      EXCEPTIONS OTHERS         = 1 ).
+    IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
+      cl_package_factory=>load_package( EXPORTING  i_package_name = lv_pack
+                                        IMPORTING  e_package      = lo_package
+                                        EXCEPTIONS OTHERS         = 1 ).
+    ENDIF.
+    IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
+      r = |ERROR load: { last_message( ) }|.
+      RETURN.
+    ENDIF.
+    " an earlier round of this run may still hold the lock ("already locked"): go on, the attribute
+    " change below reports the real reason if it fails again
+    lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
+                                EXCEPTIONS OTHERS = 1 ).
+    DATA(lv_lock_error) = COND string( WHEN sy-subrc <> 0 THEN |lock: { last_message( ) } / | ).
+    " only what changes: every signed attribute is checked by CTS again (e.g. component HOME demands
+    " change recording, "Change recording must be activated", even when HOME stays HOME)
+    SELECT SINGLE dlvunit, pdevclass, korrflag FROM tdevc WHERE devclass = @lv_pack INTO @DATA(ls_now).
+    DATA(lv_root_korr) = tree_recording( ).
+    DATA(ls_data) = VALUE scompkdtln( devclass  = lv_pack
+                                      parentcl  = i_parent
+                                      dlvunit   = ls_attr-dlvunit
+                                      pdevclass = ls_attr-pdevclass
+                                      korrflag  = lv_root_korr ).
+    lo_package->set_all_attributes(
+      EXPORTING  i_package_data = ls_data
+                 i_data_sign    = VALUE scompksign( parentcl  = abap_true
+                                                    dlvunit   = xsdbool( ls_now-dlvunit <> ls_attr-dlvunit )
+                                                    pdevclass = xsdbool( ls_now-pdevclass <> ls_attr-pdevclass )
+                                                    " only switched on
+                                                    korrflag  = xsdbool( lv_root_korr = abap_true AND ls_now-korrflag IS INITIAL ) )
+      EXCEPTIONS OTHERS         = 1 ).
+    IF sy-subrc <> 0.
+      r = |ERROR { lv_lock_error }attributes: { last_message( ) }|.
+    ELSE.
+      lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
+                        EXCEPTIONS OTHERS              = 1 ).
+      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+                  ELSE |Moved below { i_parent } (component { ls_attr-dlvunit }), recorded in | &&
+                       |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
+    ENDIF.
+    lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
   ENDMETHOD.
 
 
@@ -5736,6 +5918,8 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = create_package( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'PKG_ATTR'.
         lv_result = copy_package_attributes( i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'PKG_PARENT' OR 'PKG_REPARENT'.
+        lv_result = set_package_parent( i_name = cs_issue-obj_name i_parent = cs_issue-devclass i_test = i_test ).
       WHEN 'PKG_OBSOLETE'.
         lv_result = delete_packages( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'FIORI_AUTH'.
@@ -5753,7 +5937,14 @@ CLASS lcl_kit IMPLEMENTATION.
           lv_result = |{ lv_result } / { record_object( i_object = cs_issue-object i_name = cs_issue-obj_name ) }|.
         ENDIF.
       WHEN 'REPO_MISSING'.
-        lv_result = register_repo( i_name = cs_issue-obj_name i_test = i_test ).
+        " the kit creates the repository package first (PKG_MISSING): if that failed, abapGit would
+        " create it itself - without parent, in component HOME, with the language version of the files
+        IF i_test = abap_false AND package_exists( CONV #( cs_issue-obj_name ) ) = abap_false.
+          lv_result = |ERROR: package { cs_issue-obj_name } missing - see PKG_MISSING; not registered, otherwise | &&
+                      |abapGit would create it without parent|.
+        ELSE.
+          lv_result = register_repo( i_name = cs_issue-obj_name i_test = i_test ).
+        ENDIF.
         " folders for a newer release: excluded right away from the remote file list, before the
         " first pull (the local packages do not exist yet)
         IF lv_result NS 'ERROR' AND i_test = abap_false.
