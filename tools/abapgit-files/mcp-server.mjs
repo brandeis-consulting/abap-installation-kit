@@ -23,7 +23,7 @@ const VERSION = '1.1.0';
 const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Workflow: info (layout, packages) -> '
   + 'write_objects with all objects in one call (new packages in "packages", parent as info shows) and "commit": '
   + 'it checks references of the written objects and commits + pushes only if clean. Changes: read_objects (all '
-  + 'needed in one call) -> write_objects. Errors name only the failed objects: resend just those. '
+  + 'needed in one call) -> write_objects with "edits" (only the changed lines) and "commit".Errors name only the failed objects: resend just those. '
   + 'check/commit_push only for separate use. No need to list or read files yourself.';
 
 // ---------------------------------------------------------------------------
@@ -44,7 +44,8 @@ const TOOLS = [
     description: 'Create/update ABAP objects as abapGit files. Object keys: type,name,package,description,source; '
       + 'CLAS +testclasses,localsImp,localsDef; TABL fields[{name,key,type (data element|abap.char(10)),reference (curr/quan only)}|{include,group}]; '
       + 'SRVB serviceDefinition,bindingType; DTEL domain|dataType+length,labels; DOMA dataType,length,values; '
-      + 'MSAG messages; delete:true. Omitted keys keep existing values. Language version comes from the package: omit it.',
+      + 'MSAG messages; delete:true; edits[{old,new,key?}] instead of source for small changes (old exactly once). '
+      + 'Omitted keys keep existing values. Language version comes from the package: omit it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,9 +176,10 @@ function writeObjects(args) {
   const list = [...all.filter((o) => String(o?.type).toUpperCase() === 'DEVC'), ...all.filter((o) => String(o?.type).toUpperCase() !== 'DEVC')];
   const lines = [];
   let errors = 0; const count = {}; const touched = [];
-  for (const o of list) {
+  for (let o of list) {
     const id = `${String(o?.type ?? '?').toUpperCase()}:${String(o?.name ?? '?').toUpperCase()}`;
     try {
+      if (o?.edits !== undefined) o = applyEdits(repo, o, id);
       const r = serializeObject(repo, o, {});
       repo.scan();
       if (r.action !== 'deleted') touched.push(id);
@@ -212,6 +214,29 @@ function writeObjects(args) {
     }
   }
   return { text: [head, ...lines, ...tail].join('\n'), isError: errors > 0 || problems.length > 0 };
+}
+
+// "edits": [{old, new}] on the source of an existing object instead of the whole source
+// (fewer output tokens for small changes). Each "old" must occur exactly once; the edits
+// apply in order. "key" selects another source part (CLAS: testclasses, localsImp, ...).
+function applyEdits(repo, o, id) {
+  if (!Array.isArray(o.edits) || !o.edits.length) throw new UserError('"edits" must be a non-empty array of {old, new}');
+  const existing = repo.get(String(o.type).toUpperCase(), String(o.name).toUpperCase());
+  if (!existing) throw new UserError('edits need an existing object - send "source" for a new one');
+  const cur = deserializeObject(repo, existing);
+  const out = { ...o }; delete out.edits;
+  for (const [i, e] of o.edits.entries()) {
+    const key = e?.key || 'source';
+    if (typeof e?.old !== 'string' || typeof e?.new !== 'string') throw new UserError(`edits[${i}]: "old" and "new" (strings) are required`);
+    let text = out[key] ?? cur[key];
+    if (typeof text !== 'string') throw new UserError(`edits[${i}]: ${id} has no source part "${key}"`);
+    const norm = (s) => s.replace(/\r\n/g, '\n');
+    text = norm(text); const oldS = norm(e.old);
+    const n = oldS ? text.split(oldS).length - 1 : 0;
+    if (n !== 1) throw new UserError(`edits[${i}]: "old" found ${n} times in ${key} (must be exactly once; include more context)`);
+    out[key] = text.replace(oldS, () => norm(e.new));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

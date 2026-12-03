@@ -172,6 +172,14 @@ try {
   r = await call('write_objects', { repo, objects: [ddls, read.objects[1]] });
   ok(!r.isError && /^updated DDLS:ZI_SMOKE/m.test(r.text) && /^unchanged CLAS:ZBP_I_SMOKE/m.test(r.text), 'edited object written back', r.text);
 
+  // 6b. edits instead of the whole source
+  r = await call('write_objects', { repo, objects: [{ type: 'DDLS', name: 'ZI_SMOKE', edits: [{ old: 'note as Note,', new: 'note as Note,\n  counter as Counter2,' }] }] });
+  ok(!r.isError && /^updated DDLS:ZI_SMOKE/m.test(r.text) && fs.readFileSync(file('zsmoke_app', 'zi_smoke.ddls.asddls'), 'utf8').includes('counter as Counter2,'), 'edits: replaced in source', r.text);
+  r = await call('write_objects', { repo, objects: [{ type: 'DDLS', name: 'ZI_SMOKE', edits: [{ old: 'as', new: 'x' }] }] });
+  ok(r.isError && /found \d+ times/.test(r.text), 'edits: ambiguous "old" is an error', r.text);
+  r = await call('write_objects', { repo, objects: [{ type: 'DDLS', name: 'ZI_SMOKE', edits: [{ old: '  counter as Counter2,\n', new: '' }] }] });
+  ok(!r.isError && !fs.readFileSync(file('zsmoke_app', 'zi_smoke.ddls.asddls'), 'utf8').includes('Counter2'), 'edits: removed again', r.text);
+
   // 7. check
   r = await call('check', { repo });
   ok(r.text.startsWith('OK: '), 'check: consistent repo is OK (SAP names like I_Currency ignored)', r.text);
