@@ -1141,7 +1141,10 @@ const srvdRef = (srvd) => ({ URI: `/sap/bc/adt/ddic/srvd/sources/${encodeURIComp
 function srvbBuild(v, o, c) {
   const isNew = !v;
   if (isNew && o.serviceDefinition === undefined) return rawXmlNew('SRVB', o, c, '"serviceDefinition"', ['SRVB', 'METADATA', 'DESCRIPTION']);
-  const bt = o.bindingType === undefined ? undefined : (SRVB_BINDING[o.bindingType] || fail(`SRVB ${c.name}: unknown bindingType "${o.bindingType}" (${Object.keys(SRVB_BINDING).join(', ')})`));
+  // Spellings like "ODATA_V4_UI", "OData V4 - UI" or "odata-v4-web-api" are accepted too.
+  const btKey = o.bindingType === undefined ? undefined
+    : Object.keys(SRVB_BINDING).find((k) => k.toLowerCase() === String(o.bindingType).toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const bt = o.bindingType === undefined ? undefined : (SRVB_BINDING[btKey] || fail(`SRVB ${c.name}: unknown bindingType "${o.bindingType}" (${Object.keys(SRVB_BINDING).join(', ')})`));
   if (isNew) {
     const [type, cat, ver] = bt || SRVB_BINDING.odataV4Ui;
     const published = o.published ?? true;

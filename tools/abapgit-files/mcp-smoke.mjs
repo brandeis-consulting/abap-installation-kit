@@ -128,7 +128,7 @@ try {
 
   const list = await rpc('tools/list');
   const tools = list.result?.tools || [];
-  ok(tools.map((t) => t.name).join() === 'write_objects,read_objects,check,commit_push', 'tools/list: 4 tools', JSON.stringify(tools));
+  ok(tools.map((t) => t.name).join() === 'info,write_objects,read_objects,check,commit_push', 'tools/list: 5 tools', JSON.stringify(tools));
   console.log(`     tools/list result: ${JSON.stringify(list.result).length} chars; ${tools.map((t) => `${t.name} ${JSON.stringify(t).length}`).join(', ')}`);
 
   // 2. write_objects: new package + RAP stack in one call
@@ -200,7 +200,22 @@ try {
     ok(r.isError && /nothing staged/.test(r.text), 'commit_push: nothing to commit is an error', r.text);
   } else console.log('skip commit_push (git not found)');
 
-  // 9. bad input
+  // 9. repository package below the root package (descriptor repositories[].package = src/)
+  fs.writeFileSync(path.join(repo, 'installer', 'installation-descriptor.json'), JSON.stringify({
+    schemaVersion: 1, rootPackage: 'ZSMOKE',
+    packages: [{ name: 'ZSMOKE_INST', parent: 'ZSMOKE', languageVersion: 'abapCloud' },
+      { name: 'ZSMOKE_APP', parent: 'ZSMOKE_INST', languageVersion: 'abapCloud' },
+      { name: 'ZSMOKE_B', parent: 'ZSMOKE_INST', languageVersion: 'abapCloud' }],
+    repositories: [{ name: 'Smoke', url: 'https://example.invalid/smoke', package: 'ZSMOKE_INST' }],
+  }));
+  r = await call('info', { repo });
+  ok(!r.isError && /src\/ = package ZSMOKE_INST\n/.test(r.text) && /ZSMOKE_B: parent ZSMOKE_INST/.test(r.text), 'info: src/ = repository package, missing descriptor package listed', r.text);
+  console.log(`     result:\n${r.text.replace(/^/gm, '       ')}`);
+  r = await call('write_objects', { repo, packages: [{ name: 'ZSMOKE_B', description: 'Smoke B', parent: 'ZSMOKE_INST' }], objects: [
+    { type: 'SRVB', name: 'ZUI_SMOKE_B_O4', package: 'ZSMOKE_B', description: 'Smoke B', serviceDefinition: 'ZUI_SMOKE', bindingType: 'ODATA_V4_UI' }] });
+  ok(!r.isError && /created DEVC:ZSMOKE_B src\/zsmoke_b\//.test(r.text) && /created SRVB:ZUI_SMOKE_B_O4/.test(r.text), 'package under the repository package; bindingType spelling ODATA_V4_UI accepted', r.text);
+
+  // 10. bad input
   r = await call('write_objects', { repo: path.join(tmp, 'nope'), objects: [] });
   ok(r.isError && /no \.abapgit\.xml/.test(r.text), 'write_objects: wrong repo path is an error', r.text);
   r = await call('read_objects', { repo });

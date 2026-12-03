@@ -17,7 +17,12 @@ import {
   UserError, Repo, serializeObject, deserializeObject, stripCdsComments, WRITTEN,
 } from './abapgit-files.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
+
+// Shown to the agent once per session (MCP "instructions").
+const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Workflow: info (layout, packages) -> '
+  + 'write_objects (all objects in one call; new packages in "packages", parent as info shows) -> check -> commit_push. '
+  + 'Errors name only the failed objects: resend just those. No need to list or read files yourself.';
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -27,6 +32,11 @@ const S = { type: 'string' };
 const REPO = { type: 'string', description: 'Local repo root (has .abapgit.xml)' };
 
 const TOOLS = [
+  {
+    name: 'info',
+    description: 'Repo layout: packages (folder, parent, language version, object count), descriptor packages not yet in the repo. Call first instead of listing files.',
+    inputSchema: { type: 'object', properties: { repo: REPO }, required: ['repo'] },
+  },
   {
     name: 'write_objects',
     description: 'Create/update ABAP objects as abapGit files. Object keys: type,name,package,description,source; '
@@ -86,9 +96,25 @@ const need = (args, key, kind) => {
 //   2. the only descriptor parent that is neither a descriptor package nor a folder.
 // Otherwise the CLI inference is used; if that collides with a first-level folder
 // (repo with a single package folder), the root is "$ROOT".
+// 0. First choice: abapGit maps the starting folder to the repository package, which
+//    the descriptor names in repositories[].package (entry whose url is this clone's
+//    origin, else the only entry).
+function descriptorRepoPackage(root) {
+  const f = path.join(root, 'installer', 'installation-descriptor.json');
+  if (!fs.existsSync(f)) return null;
+  let repos;
+  try { repos = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')).repositories; } catch { return null; }
+  if (!Array.isArray(repos) || !repos.length) return null;
+  const norm = (u) => String(u || '').toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '');
+  const origin = norm(spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8' }).stdout?.trim());
+  const hit = repos.find((r) => origin && norm(r?.url) === origin) || (repos.length === 1 ? repos[0] : null);
+  return hit?.package ? String(hit.package).toUpperCase() : null;
+}
 function openRepo(root) {
   const probe = new Repo(root, { rootPackage: '$ROOT' });
   if (probe.folderLogic !== 'FULL') return new Repo(root);
+  const repoPkg = descriptorRepoPackage(probe.root);
+  if (repoPkg) return new Repo(root, { rootPackage: repoPkg });
   const desc = probe.descriptorPackages;
   const first = [...probe.pkgDirs].filter(([, d]) => path.dirname(d) === probe.srcRoot).map(([p]) => p);
   let c = new Set(first.map((p) => desc.get(p)?.parent).filter(Boolean));
@@ -168,6 +194,28 @@ function writeObjects(args) {
   const head = errors ? `ERRORS: ${errors} of ${list.length} failed (others written${summary ? `: ${summary}` : ''}); fix and resend only the failed ones`
     : `OK: ${summary || 'nothing to do'}`;
   return { text: [head, ...lines].join('\n'), isError: errors > 0 };
+}
+
+// ---------------------------------------------------------------------------
+// info
+// ---------------------------------------------------------------------------
+
+function info(args) {
+  const repo = openRepo(need(args, 'repo', 'string'));
+  const count = new Map();
+  for (const o of repo.objects.values()) if (o.type !== 'DEVC') count.set(o.dir, (count.get(o.dir) || 0) + 1);
+  const lv = (p) => repo.descriptorPackages.get(p)?.languageVersion;
+  const lines = [`folder logic ${repo.folderLogic}; ${rel(repo, repo.srcRoot)}/ = package ${repo.rootPackage}${repo.rootPackageInferred ? ' (inferred)' : ''}`];
+  for (const [p, d] of [...repo.pkgDirs].sort((a, b) => a[1].localeCompare(b[1]))) {
+    const parent = repo.parentPackage(p);
+    lines.push(`${p}: ${rel(repo, d) || '.'}/, parent ${parent || '-'}${lv(p) ? `, ${lv(p)}` : ''}, ${count.get(d) || 0} object(s)`);
+  }
+  const missing = [...repo.descriptorPackages].filter(([p]) => !repo.pkgDirs.has(p) && p !== repo.rootPackage);
+  if (missing.length) {
+    lines.push('descriptor packages not in the repo (create with write_objects packages:[{name,parent,description}]):');
+    for (const [p, d] of missing) lines.push(`  ${p}: parent ${d.parent || '-'}${d.languageVersion ? `, ${d.languageVersion}` : ''}`);
+  }
+  return { text: lines.join('\n') };
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +419,7 @@ function commitPush(args) {
 // JSON-RPC / MCP stdio
 // ---------------------------------------------------------------------------
 
-const HANDLERS = { write_objects: writeObjects, read_objects: readObjects, check, commit_push: commitPush };
+const HANDLERS = { info, write_objects: writeObjects, read_objects: readObjects, check, commit_push: commitPush };
 
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
 
@@ -385,6 +433,7 @@ function handle(msg) {
         protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
         capabilities: { tools: {} },
         serverInfo: { name: 'abapgit-files', version: VERSION },
+        instructions: INSTRUCTIONS,
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

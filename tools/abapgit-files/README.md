@@ -58,6 +58,7 @@ objects in one tool call instead of shelling out to the CLI with JSON files.
 
 | Tool | Input | Result |
 |------|-------|--------|
+| `info` | `repo` | layout: which package the starting folder is, each package with folder, parent, language version and object count, and descriptor packages not yet in the repo. Saves the agent from listing files. |
 | `write_objects` | `repo`, `objects` (per-object JSON as below), optional `packages` (`[{name, description, parent}]`, created first) | `OK: ...` or `ERRORS: ...`, then one line per object (`created`/`updated`/`unchanged`/`deleted`, files, `WARN:`). A failing object does not stop the others; its line says what to fix. |
 | `read_objects` | `repo`, `objects` (`["TYPE:NAME", "NAME"]`) | compact JSON as `deserialize`, to edit and write back |
 | `check` | `repo`, optional `package` (with sub-packages) | local check without SAP: names referenced in CDS (`select from`, `join`, `projection on`, `composition of`, `association to`, `redirected to`), BDEF (`define behavior for`, `persistent table`, `draft table`, `implementation in class`), SRVD (`expose`), DDLX, DCLS, SRVB and behavior pools exist in the repo; names not starting with Z/Y count as SAP objects; names found in another abapGit clone next to the repo are reported as info. Also: declared name = file name (DDLS, CLAS, INTF, SRVD, BDEF), XML parses. Runs the `abaplint` CLI in addition if it is installed. |
@@ -76,13 +77,20 @@ Registration in a project `.mcp.json`:
 }
 ```
 
-The tool schemas are kept small on purpose (about 2 000 characters for all four):
+The tool schemas are kept small on purpose (about 2 300 characters for all five):
 they are part of the agent's context on every call. The per-type keys are listed
 in this README; error messages name the wrong key or missing value.
 
-Folder logic `FULL`: the root package name is taken from the installation
-descriptor where unambiguous (parent of the descriptor packages that are
-first-level folders), so a new first-level package can name its real parent.
+On `initialize` the server sends short instructions (workflow `info` ->
+`write_objects` -> `check` -> `commit_push`). `bindingType` of SRVB also accepts
+spellings such as `ODATA_V4_UI` or `OData V4 - UI`.
+
+Folder logic `FULL`: the package of the starting folder is the repository package
+of the installation descriptor (`repositories[].package` of the entry whose `url`
+is the clone's `origin`, or of the only entry), as abapGit maps it. Without such
+an entry it is taken from the descriptor where unambiguous (parent of the
+descriptor packages that are first-level folders), so a new first-level package
+can name its real parent.
 
 Smoke test (temporary repo in the OS temp folder, also tests `commit_push`
 against a local bare remote): `node mcp-smoke.mjs [--keep]`.
