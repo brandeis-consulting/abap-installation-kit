@@ -162,13 +162,27 @@
 *& the kit has no static dependency on abapGit or on the installed
 *& repositories - and the installed repositories none on the kit.
 *&
+*& The kit itself (prio 0, every run):
+*&  KIT_OUTDATED  this report differs from installer/
+*&                zaik_install_and_repair.abap on GitHub (P_KITSRC): it
+*&                does not replace itself while it runs - copy the new
+*&                version, run again (P_KITCHK = space: no check)
+*&  KIT_UPDATE    its tools - app deployer ZAIK_APP_DEPLOYER, regression
+*&                job ZAIK_REGRESSION_JOB, run log ZAIK_RUN/_ITEM - are the
+*&                abapGit repository of the kit (/src, P_KITURL) in the
+*&                local package P_KITPKG ($ZAIK below $TMP): created,
+*&                registered and pulled first (P_KITUPD; P_KITONL: only
+*&                that). Not transported, no project depends on it
+*&  KIT_WAITING   the former package ZAIK is registered with the same
+*&                repository: KIT_UPDATE after UNINST_AIK
+*&
 *& Deployment data (launchpad app, SU24 values) comes only from the
 *& installation descriptor, keys apps (per service binding) and
 *& jobCatalogs (per application job catalog); productive code does not
 *& depend on the kit. Checking, creating and deleting this content is done by the app
-*& deployer ZAIK_APP_DEPLOYER (installer/zaik_app_deployer.abap, $TMP
-*& like the kit; a stand-alone tool, usable without the kit). The kit
-*& installs it itself (step DEPLOYER) and calls it with the content as
+*& deployer ZAIK_APP_DEPLOYER (src/zaik_app_deployer.prog.abap, package
+*& $ZAIK; a stand-alone tool, usable without the kit). It comes with
+*& KIT_UPDATE; the kit calls it with the content as
 *& JSON, the packages, requests and - with P_LPBAS/P_LPUSR - role, business
 *& catalog and user; its findings appear in the kit's list. Its steps,
 *& parameters and authorizations: header of the deployer and README.
@@ -245,12 +259,15 @@
 *& every run (SUMMARY) counts what was done, what is open, what needs a
 *& go and what failed.
 *&
-*& Findings log: every run replaces the content of table ZAIK_FINDING
-*& if it exists (one row per finding: STATUS OPEN/HINT/TESTED/DONE/ERROR,
-*& KIND, CATEGORY, object, package, FINDING = what is wrong and why it
-*& matters, ACTION = the repair the report offers, OUTCOME = result of
-*& test run or repair). The table can be evaluated by SQL, e.g. by an AI
-*& assistant. The findings are also exported to memory ID
+*& Run log (tables of the kit's package, written only if they exist):
+*& ZAIK_RUN one row per run (system, repository, mode INSTALL/UNINSTALL/
+*& KIT_UPDATE, Fiori stage, test run, start, end, VERDICT G/Y/R, errors,
+*& warnings, open steps, summary, user, job, request, PARENT_ID = run of
+*& the regression job), ZAIK_RUN_ITEM one row per finding (STATUS
+*& OPEN/HINT/TESTED/DONE/ERROR/WARNING, KIND, CATEGORY, object, package,
+*& INFO = what is wrong and why it matters, ACTION = the repair the
+*& report offers, RESULT = result of test run or repair). Evaluated by
+*& SQL, e.g. by an AI assistant. The findings are also exported to memory ID
 *& ZAIK_INSTALL_AND_REPAIR (IMPORT issues ... after SUBMIT).
 *& P_NODISP runs without ALV (for SUBMIT from tests).
 *&
@@ -395,9 +412,18 @@ PARAMETERS p_verify TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 " installation descriptor as JSON instead of reading it from GitHub (SUBMIT only: tests, projects
 " without a descriptor on GitHub)
 PARAMETERS p_desc TYPE string NO-DISPLAY.
-" source of the app deployer ZAIK_APP_DEPLOYER (raw URL; empty = branch main of the kit's repository,
-" '-' = do not compare, use the installed version)
-PARAMETERS p_dplsrc TYPE string NO-DISPLAY.
+" the kit itself (KIT_CHECK, KIT_UPDATE): this report is a single source outside abapGit; its tools
+" (app deployer, regression job, run log) are the abapGit repository P_KITURL in the local package
+" P_KITPKG. P_KITCHK: compare this report with P_KITSRC (raw URL, empty = branch main of the kit's
+" repository) and stop when it differs. P_KITUPD: register and pull P_KITPKG first. P_KITONL: only
+" that (step 1 of the regression job). P_PARENT: run of the regression job this run belongs to
+PARAMETERS p_kitchk TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
+PARAMETERS p_kitupd TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
+PARAMETERS p_kitonl TYPE abap_bool NO-DISPLAY.
+PARAMETERS p_kiturl TYPE string NO-DISPLAY.
+PARAMETERS p_kitpkg TYPE devclass DEFAULT '$ZAIK' NO-DISPLAY.
+PARAMETERS p_kitsrc TYPE string NO-DISPLAY.
+PARAMETERS p_parent TYPE sysuuid_x16 NO-DISPLAY.
 
 
 " Installation descriptor (installer/installation-descriptor.json of the entry repository): the contract with
@@ -799,23 +825,42 @@ CLASS lcl_kit DEFINITION FINAL.
              text_de  TYPE as4text,
            END OF ty_expected,
            tt_expected TYPE STANDARD TABLE OF ty_expected WITH EMPTY KEY,
-           BEGIN OF ty_finding,
-             seqno     TYPE i,
-             prio      TYPE i,
-             run_ts    TYPE timestampl,
-             test_mode TYPE abap_bool,
-             status    TYPE string,
-             kind      TYPE string,
-             category  TYPE string,
-             object    TYPE trobjtype,
-             obj_name  TYPE sobj_name,
-             devclass  TYPE devclass,
-             finding   TYPE string,
-             action    TYPE string,
-             outcome   TYPE string,
-             risk      TYPE string,
-             explanation TYPE string,
-           END OF ty_finding,
+           " rows of the run log (tables ZAIK_RUN and ZAIK_RUN_ITEM, written dynamically)
+           BEGIN OF ty_run,
+             run_id      TYPE sysuuid_x16,
+             parent_id   TYPE sysuuid_x16,
+             system_id   TYPE sysysid,
+             repo_url    TYPE c LENGTH 132,
+             run_mode    TYPE c LENGTH 10,
+             stage       TYPE c LENGTH 3,
+             test_run    TYPE c LENGTH 1,
+             started_at  TYPE timestampl,
+             finished_at TYPE timestampl,
+             verdict     TYPE c LENGTH 1,
+             errors      TYPE i,
+             warnings    TYPE i,
+             open_steps  TYPE i,
+             summary     TYPE c LENGTH 255,
+             run_user    TYPE xubname,
+             job_name    TYPE btcjob,
+             job_count   TYPE btcjobcnt,
+             trkorr      TYPE trkorr,
+           END OF ty_run,
+           BEGIN OF ty_run_item,
+             run_id   TYPE sysuuid_x16,
+             line_no  TYPE i,
+             prio     TYPE i,
+             status   TYPE c LENGTH 10,
+             kind     TYPE c LENGTH 12,
+             category TYPE c LENGTH 14,
+             object   TYPE trobjtype,
+             obj_name TYPE sobj_name,
+             devclass TYPE devclass,
+             info     TYPE c LENGTH 255,
+             action   TYPE c LENGTH 30,
+             result   TYPE c LENGTH 255,
+             risk     TYPE c LENGTH 8,
+           END OF ty_run_item,
            BEGIN OF ty_repo,
              step     TYPE i,
              name     TYPE string,
@@ -899,7 +944,6 @@ CLASS lcl_kit DEFINITION FINAL.
                c_struct  TYPE string VALUE `Package`,
                c_follow  TYPE string VALUE `Follow-up`,
                c_tool    TYPE string VALUE `Tool`,
-               c_log_tab TYPE tabname VALUE 'ZAIK_FINDING',
                " package of the former BAdI contract (enhancement spot ZAIK_DEPLOYMENT_DESCRIPTORS,
                " interfaces ZIF_AIK_*) that earlier kit versions installed - removed by UNINST_AIK
                c_aik_package TYPE devclass VALUE 'ZAIK',
@@ -926,6 +970,11 @@ CLASS lcl_kit DEFINITION FINAL.
     DATA mt_issues   TYPE tt_issue.
     DATA mt_rows     TYPE STANDARD TABLE OF ty_row WITH EMPTY KEY.
     DATA mv_verdict  TYPE string.
+    " counts of the summary row for the run log (ZAIK_RUN): verdict G/Y/R
+    DATA mv_light    TYPE c LENGTH 1.
+    DATA mv_errors   TYPE i.
+    DATA mv_warnings TYPE i.
+    DATA mv_open     TYPE i.
     DATA mo_alv      TYPE REF TO cl_salv_table.
     DATA mr_packages TYPE RANGE OF devclass.
     DATA mv_pool       TYPE program.
@@ -1036,7 +1085,7 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS refresh_caches RETURNING VALUE(r) TYPE string.
     METHODS catalog_references IMPORTING i_catalog TYPE string i_broken TYPE abap_bool
                                RETURNING VALUE(r) TYPE string.
-    " app deployer (report ZAIK_APP_DEPLOYER, $TMP like the kit): checks, creates and deletes launchpad
+    " app deployer (report ZAIK_APP_DEPLOYER in the kit's package $ZAIK): checks, creates and deletes launchpad
     " catalogs, launchpad apps and SU24 values; the kit passes the content as JSON and reads its findings
     TYPES: BEGIN OF ty_d_row,           " same structure as LCL_DEPLOYER=>TY_ROW of the deployer
              category TYPE c LENGTH 14,
@@ -1050,12 +1099,18 @@ CLASS lcl_kit DEFINITION FINAL.
            tt_d_row  TYPE STANDARD TABLE OF ty_d_row WITH EMPTY KEY,
            ty_d_line TYPE c LENGTH 255,
            tt_d_line TYPE STANDARD TABLE OF ty_d_line WITH EMPTY KEY.
-    CONSTANTS: c_deployer     TYPE c LENGTH 17 VALUE 'ZAIK_APP_DEPLOYER',
-               c_deployer_url TYPE string
-                 VALUE `https://raw.githubusercontent.com/brandeis-consulting/abap-installation-kit/main/installer/zaik_app_deployer.abap`.
-    DATA mt_deployer_src   TYPE tt_d_line.
-    DATA mv_deployer_read  TYPE abap_bool.
-    DATA mv_deployer_error TYPE string.
+    CONSTANTS: c_deployer TYPE c LENGTH 17 VALUE 'ZAIK_APP_DEPLOYER',
+               c_kit      TYPE c LENGTH 23 VALUE 'ZAIK_INSTALL_AND_REPAIR',
+               c_kit_repo TYPE string VALUE `https://github.com/brandeis-consulting/abap-installation-kit`,
+               c_kit_url  TYPE string
+                 VALUE `https://raw.githubusercontent.com/brandeis-consulting/abap-installation-kit/main/installer/zaik_install_and_repair.abap`,
+               c_run_tab  TYPE tabname VALUE 'ZAIK_RUN',
+               c_item_tab TYPE tabname VALUE 'ZAIK_RUN_ITEM'.
+    DATA mt_kit_src   TYPE tt_d_line.
+    DATA mv_kit_read  TYPE abap_bool.
+    DATA mv_kit_error TYPE string.
+    DATA mv_started   TYPE timestampl.
+    DATA mv_run_id    TYPE sysuuid_x16.
     METHODS deployer IMPORTING is_content TYPE ty_content
                                i_uninst   TYPE abap_bool DEFAULT abap_false
                                i_item     TYPE string OPTIONAL
@@ -1065,9 +1120,13 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS deployer_item IMPORTING i_category TYPE csequence i_object TYPE trobjtype i_name TYPE sobj_name
                                     i_test TYPE abap_bool
                           RETURNING VALUE(r) TYPE string.
-    METHODS deployer_state RETURNING VALUE(r) TYPE string.
     METHODS find_deployer IMPORTING i_kind TYPE string.
-    METHODS install_deployer IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
+    " the kit itself: this report against GitHub, its package P_KITPKG (abapGit repository P_KITURL)
+    METHODS kit_state RETURNING VALUE(r) TYPE string.
+    METHODS kit_url RETURNING VALUE(r) TYPE string.
+    METHODS find_kit.
+    METHODS kit_package_state RETURNING VALUE(r) TYPE string.
+    METHODS update_kit_package IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS exception_text IMPORTING ix TYPE REF TO cx_root RETURNING VALUE(r) TYPE string.
     METHODS user_has IMPORTING i_user   TYPE xubname
                                i_object TYPE ust12-objct
@@ -1394,7 +1453,7 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_transport = `Per category - column EXPLAIN.`.
       WHEN 'P_NODISP'.
         lv_what = `No result list and no popups (for SUBMIT from tests): the findings go to memory ID ` &&
-                  `ZAIK_INSTALL_AND_REPAIR and to table ZAIK_FINDING (if it exists).`.
+                  `ZAIK_INSTALL_AND_REPAIR and to the run log ZAIK_RUN / ZAIK_RUN_ITEM (if it exists).`.
       WHEN 'P_TPLAC' OR 'P_TPLNAC'.
         lv_what = `Optional: package whose software component and transport layer the packages of this ` &&
                   `language version get (PKG_ATTR, package API). Empty (usual): new packages take them from the ` &&
@@ -1501,6 +1560,25 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA lt_history TYPE tt_issue.
     DATA lv_last_signature TYPE string.
     DATA(lv_dialog) = xsdbool( sy-batch = abap_false AND p_nodisp = abap_false ).
+    GET TIME STAMP FIELD mv_started.
+
+    " only the kit's own package (step 1 of the regression job): no project, no descriptor
+    IF p_kitonl = abap_true.
+      mv_safe = abap_true.
+      find_kit( ).
+      IF p_test = abap_false.
+        mv_executed = abap_true.
+      ENDIF.
+      LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_kit>) WHERE action IS NOT INITIAL.
+        fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_kit> ).
+      ENDLOOP.
+      add_summary( ).
+      save( ).
+      IF p_nodisp = abap_false.
+        display( ).
+      ENDIF.
+      RETURN.
+    ENDIF.
 
     " installation descriptor: read again for every run (the screen may show an older state)
     IF lcl_descriptor=>load( i_url = p_url i_json = p_desc ) = abap_false.
@@ -1797,6 +1875,10 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_light) = COND #( WHEN lv_error > 0 OR lv_blocked = abap_true THEN c_red
                              WHEN lv_open > 0 OR lv_go > 0              THEN c_yellow
                              ELSE c_green ).
+    mv_light    = COND #( WHEN lv_light = c_red THEN 'R' WHEN lv_light = c_yellow THEN 'Y' ELSE 'G' ).
+    mv_errors   = lv_error.
+    mv_warnings = lv_warn.
+    mv_open     = lv_open + lv_go.
     mv_verdict = |{ COND string( WHEN p_test = abap_true THEN `Test run` ELSE `Run` ) }: | &&
                  COND string( WHEN lv_error > 0 THEN |{ lv_error } error(s) - see the red rows|
                               WHEN lv_blocked = abap_true THEN `blocked - see the red rows`
@@ -1910,6 +1992,11 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD detect.
+    " Prio 0 - the kit itself: this report up to date (KIT_OUTDATED), its package (KIT_UPDATE)
+    find_kit( ).
+    IF p_kitonl = abap_true.
+      RETURN.
+    ENDIF.
     " Prio 0 - precondition: root package exists and is ABAP for Cloud Development (+ abapGit)
     check_root( ).
 
@@ -1961,9 +2048,9 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD fix_all.
-    " the app deployer first: the launchpad and SU24 steps (install and uninstall) call it
-    LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_deployer>) WHERE category = 'DEPLOYER'.
-      fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_deployer> ).
+    " the kit's package first: the launchpad and SU24 steps (install and uninstall) call its app deployer
+    LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_kit>) WHERE category = 'KIT_UPDATE' AND action IS NOT INITIAL.
+      fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_kit> ).
     ENDLOOP.
 
     " uninstallation: repositories in reverse catalog order, then the rest of the root tree
@@ -2301,12 +2388,22 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `Roles are maintained by the role administration (PFCG), not by the kit.`
       WHEN 'AUTH_REQUEST'   THEN `Hint only: send this text to the role administration (Basis). With SU24 proposals ` &&
                                  `PFCG proposes the values when the service or job catalog is added to the role menu.`
-      WHEN 'DEPLOYER'       THEN `Creates or updates the app deployer ZAIK_APP_DEPLOYER (INSERT REPORT, after a syntax check) ` &&
-                                 `as a report in $TMP from installer/zaik_app_deployer.abap of the kit's repository (branch ` &&
-                                 `main, or P_DPLSRC). Like the kit it is a tool of the development system: not transported, ` &&
-                                 `nothing depends on it. The launchpad and SU24 steps (LP_*, SU24_*, UNINST_LP) run in it, with ` &&
-                                 `P_LPBAS/P_LPUSR also role, business catalog and assignment (ROLE_*, BCAT_*, USER_*). ` &&
-                                 `Not touched by an uninstall. Reversible: delete the report.`
+      WHEN 'DEPLOYER'       THEN `Hint only: the app deployer ZAIK_APP_DEPLOYER is missing. It comes with the kit's local ` &&
+                                 `package P_KITPKG (step KIT_UPDATE); the launchpad and SU24 steps run in it.`
+      WHEN 'KIT_OUTDATED'   THEN `Stop: this report differs from installer/zaik_install_and_repair.abap on GitHub (branch ` &&
+                                 `main, or P_KITSRC). It does not replace itself while it runs: copy the new version over ` &&
+                                 `the report (SE38/ADT, it stays where it is, e.g. $TMP), activate, run again. The regression ` &&
+                                 `job ZAIK_REGRESSION_JOB replaces it before it starts it. Switch off: P_KITCHK = space.`
+      WHEN 'KIT_CHECK'      THEN `Warning: the version of the kit on GitHub could not be read - this report was not ` &&
+                                 `compared and runs as it is.`
+      WHEN 'KIT_UPDATE'     THEN `Creates the local package P_KITPKG ($ZAIK, below $TMP) if missing, registers the kit's ` &&
+                                 `repository (P_KITURL, branch main) in abapGit for it and pulls it: app deployer ` &&
+                                 `ZAIK_APP_DEPLOYER, regression job ZAIK_REGRESSION_JOB, run log tables ZAIK_RUN and ` &&
+                                 `ZAIK_RUN_ITEM. Every run does it first (P_KITUPD). Local objects: not transported, nothing ` &&
+                                 `of the installed projects depends on them; an uninstall of a project does not touch them. ` &&
+                                 `Reversible: abapGit uninstall of the package (deletes the run log).`
+      WHEN 'KIT_WAITING'    THEN `Hint only: the former package ZAIK is registered in abapGit with the kit's repository - ` &&
+                                 `a pull there would put the tools into ZAIK. KIT_UPDATE follows after UNINST_AIK.`
       WHEN 'LP_CATALOG'     THEN `Via the app deployer (ZAIK_APP_DEPLOYER): ` &&
                                  `creates the technical catalog (UIAC) with SAP's launchpad API CL_SUI_TM_CAT_WRITER ` &&
                                  `in the Standard ABAP package for Fiori and authorization content (P_FACNAC), recorded in P_TRKORR - a ` &&
@@ -3055,7 +3152,7 @@ CLASS lcl_kit IMPLEMENTATION.
               IMPORTING et_rows    = DATA(lt_rows)
                         e_error    = DATA(lv_error) ).
     IF lv_error IS NOT INITIAL.
-      RETURN.   " step DEPLOYER first, the next round checks the content
+      RETURN.   " deployer missing: KIT_UPDATE first, the next round checks the content
     ENDIF.
     LOOP AT lt_rows INTO DATA(ls_row).
       IF ls_row-category = 'CONTENT_ERROR'.
@@ -3085,7 +3182,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_prog) = CONV progname( c_deployer ).
     SELECT SINGLE @abap_true FROM trdir WHERE name = @lv_prog INTO @DATA(lv_exists).
     IF lv_exists = abap_false.
-      e_error = |Report { c_deployer } missing - see step DEPLOYER|.
+      e_error = |Report { c_deployer } missing - it comes with package { p_kitpkg } (KIT_UPDATE)|.
       RETURN.
     ENDIF.
     DATA(lv_json) = /ui2/cl_json=>serialize( data        = is_content
@@ -3125,7 +3222,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDTRY.
     IMPORT rows = et_rows FROM MEMORY ID c_deployer.
     IF sy-subrc <> 0.
-      e_error = |{ c_deployer } returned no result (older version? see step DEPLOYER)|.
+      e_error = |{ c_deployer } returned no result (older version? pull package { p_kitpkg }, KIT_UPDATE)|.
     ENDIF.
     FREE MEMORY ID c_deployer.
   ENDMETHOD.
@@ -3162,30 +3259,29 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD deployer_state.
-    " empty = the app deployer is installed and equal to its source; else what is wrong
-    DATA(lv_prog) = CONV progname( c_deployer ).
+  METHOD kit_url.
+    r = COND #( WHEN p_kiturl IS NOT INITIAL THEN p_kiturl ELSE c_kit_repo ).
+  ENDMETHOD.
+
+
+  METHOD kit_state.
+    " empty = this report equals installer/zaik_install_and_repair.abap on GitHub (or the source is not
+    " readable: MV_KIT_ERROR); `differs` = another version is on GitHub
     DATA lt_local TYPE tt_d_line.
-    READ REPORT lv_prog INTO lt_local.
-    DATA(lv_missing) = xsdbool( sy-subrc <> 0 ).
-    IF p_dplsrc = `-` AND lv_missing = abap_false.
-      RETURN.
-    ENDIF.
-    " the source is needed in both cases: to compare and to install (step DEPLOYER)
-    IF mv_deployer_read = abap_false.
-      mv_deployer_read = abap_true.
-      DATA(lv_url) = COND string( WHEN p_dplsrc IS NOT INITIAL AND p_dplsrc <> `-` THEN p_dplsrc ELSE c_deployer_url ).
+    IF mv_kit_read = abap_false.
+      mv_kit_read = abap_true.
+      DATA(lv_url) = COND string( WHEN p_kitsrc IS NOT INITIAL THEN p_kitsrc ELSE c_kit_url ).
       GET TIME STAMP FIELD DATA(lv_now).
       lcl_descriptor=>fetch( EXPORTING i_url   = |{ lv_url }{ COND string( WHEN lv_url CS '?' THEN `&` ELSE `?` ) }t={ lv_now }|
                              IMPORTING e_json  = DATA(lv_source)
-                                       e_error = mv_deployer_error ).
-      IF mv_deployer_error IS NOT INITIAL.
+                                       e_error = mv_kit_error ).
+      IF mv_kit_error IS NOT INITIAL.
         " no HTTPS to raw.githubusercontent.com (SSL): the same file via abapGit; repository and branch
         " from the raw URL https://raw.githubusercontent.com/<owner>/<repository>/<branch>/installer/<file>
         SPLIT lv_url AT `/` INTO TABLE DATA(lt_part).
-        DATA(lv_git_repo)   = `https://github.com/brandeis-consulting/abap-installation-kit`.
+        DATA(lv_git_repo)   = c_kit_repo.
         DATA(lv_git_branch) = `main`.
-        DATA(lv_git_file)   = `zaik_app_deployer.abap`.
+        DATA(lv_git_file)   = `zaik_install_and_repair.abap`.
         IF lines( lt_part ) = 8 AND lt_part[ 3 ] = `raw.githubusercontent.com`.
           lv_git_repo   = |https://github.com/{ lt_part[ 4 ] }/{ lt_part[ 5 ] }|.
           lv_git_branch = lt_part[ 6 ].
@@ -3197,107 +3293,195 @@ CLASS lcl_kit IMPLEMENTATION.
                                        IMPORTING e_json   = lv_source
                                                  e_error  = DATA(lv_git_error) ).
         IF lv_git_error IS INITIAL.
-          CLEAR mv_deployer_error.
+          CLEAR mv_kit_error.
         ELSE.
-          mv_deployer_error = |{ mv_deployer_error } / via abapGit: { lv_git_error }|.
+          mv_kit_error = |{ mv_kit_error } / via abapGit: { lv_git_error }|.
         ENDIF.
       ENDIF.
       REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf IN lv_source WITH cl_abap_char_utilities=>newline.
       SPLIT lv_source AT cl_abap_char_utilities=>newline INTO TABLE DATA(lt_split).
-      mt_deployer_src = VALUE #( FOR lv_line IN lt_split ( CONV ty_d_line( lv_line ) ) ).
-      WHILE mt_deployer_src IS NOT INITIAL AND mt_deployer_src[ lines( mt_deployer_src ) ] IS INITIAL.
-        DELETE mt_deployer_src INDEX lines( mt_deployer_src ).
+      mt_kit_src = VALUE #( FOR lv_line IN lt_split ( CONV ty_d_line( lv_line ) ) ).
+      WHILE mt_kit_src IS NOT INITIAL AND mt_kit_src[ lines( mt_kit_src ) ] IS INITIAL.
+        DELETE mt_kit_src INDEX lines( mt_kit_src ).
       ENDWHILE.
-      IF mv_deployer_error IS INITIAL AND mt_deployer_src IS INITIAL.
-        mv_deployer_error = `empty file`.
+      IF mv_kit_error IS INITIAL AND mt_kit_src IS INITIAL.
+        mv_kit_error = `empty file`.
       ENDIF.
     ENDIF.
-    IF lv_missing = abap_true.
-      r = `missing`.
-      RETURN.
-    ENDIF.
-    IF mv_deployer_error IS NOT INITIAL.
-      RETURN.   " source not readable: the installed version is used (warning of FIND_DEPLOYER)
-    ENDIF.
+    CHECK mv_kit_error IS INITIAL.
+    DATA(lv_prog) = CONV progname( c_kit ).
+    READ REPORT lv_prog INTO lt_local.
     WHILE lt_local IS NOT INITIAL AND lt_local[ lines( lt_local ) ] IS INITIAL.
       DELETE lt_local INDEX lines( lt_local ).
     ENDWHILE.
-    IF lt_local <> mt_deployer_src.
+    IF lt_local <> mt_kit_src.
       r = `differs`.
     ENDIF.
   ENDMETHOD.
 
 
-  METHOD find_deployer.
-    " the launchpad and SU24 steps need the app deployer: missing or another version -> step DEPLOYER
-    CHECK NOT line_exists( mt_issues[ category = 'DEPLOYER' ] ).
-    DATA(lv_state) = deployer_state( ).
-    IF mv_deployer_error IS NOT INITIAL AND lv_state IS INITIAL.
-      add( i_kind = i_kind i_category = 'DEPLOYER' i_object = 'PROG' i_name = CONV #( c_deployer ) i_warn = abap_true
-           i_info = |Source of { c_deployer } not readable ({ mv_deployer_error }) - the installed version is used| ).
+  METHOD kit_package_state.
+    " what the kit's own package needs: empty = registered and equal to GitHub
+    IF package_exists( p_kitpkg ) = abap_false.
+      r = |package { p_kitpkg } missing|.
       RETURN.
     ENDIF.
-    CHECK lv_state IS NOT INITIAL.
-    add( i_prio = 1 i_kind = i_kind i_category = 'DEPLOYER' i_object = 'PROG' i_name = CONV #( c_deployer )
-         i_info = COND string( WHEN lv_state = `missing`
-                          THEN |App deployer { c_deployer } missing: the launchpad and SU24 steps follow after it|
-                          ELSE |App deployer { c_deployer } differs from { COND string( WHEN p_dplsrc IS NOT INITIAL
-                                                                                         THEN p_dplsrc ELSE c_deployer_url ) }| )
-         i_action = COND string( WHEN lv_state = `missing` THEN `Create report in $TMP` ELSE `Update report` ) ).
+    DATA(lv_pool) = git_pool( ).
+    IF lv_pool IS INITIAL.
+      r = |ERROR: { mv_pool_error }|.
+      RETURN.
+    ENDIF.
+    IF repo_registered( p_kitpkg ) = abap_false.
+      r = |{ p_kitpkg } not registered in abapGit|.
+      RETURN.
+    ENDIF.
+    DATA(lv_count) = 0.
+    DATA(lv_i18n)  = 0.
+    DATA(lv_error) = ``.
+    DATA(lv_empty) = ``.
+    PERFORM repo_changes IN PROGRAM (lv_pool) USING p_kitpkg lv_empty lv_empty
+                                              CHANGING lv_count lv_i18n lv_error.
+    IF lv_error IS NOT INITIAL.
+      r = |ERROR: { lv_error }|.
+    ELSEIF lv_count > 0.
+      r = |{ lv_count } object(s) differ from GitHub|.
+    ENDIF.
   ENDMETHOD.
 
 
-  METHOD install_deployer.
-    " the app deployer as a report in $TMP, like the kit: a tool of the development system, not transported
-    DATA(lv_state) = deployer_state( ).
-    IF mv_deployer_error IS NOT INITIAL.
-      r = |ERROR: source of { c_deployer } not readable ({ mv_deployer_error })|.
+  METHOD find_kit.
+    " KIT_OUTDATED: this report must be the version on GitHub - it does not replace itself while it
+    " runs (the regression job replaces it before it starts it). Copy the new version, then run again
+    IF p_kitchk = abap_true.
+      DATA(lv_state) = kit_state( ).
+      IF lv_state IS NOT INITIAL.
+        add( i_prio = 0 i_kind = c_install i_category = 'KIT_OUTDATED' i_object = 'PROG' i_name = CONV #( c_kit )
+             i_info = |{ c_kit } differs from { COND string( WHEN p_kitsrc IS NOT INITIAL THEN p_kitsrc ELSE c_kit_url ) }: | &&
+                      |copy that version over this report (SE38/ADT), activate, run again| ).
+        RETURN.
+      ELSEIF mv_kit_error IS NOT INITIAL.
+        add( i_kind = c_install i_category = 'KIT_CHECK' i_object = 'PROG' i_name = CONV #( c_kit ) i_warn = abap_true
+             i_info = |Version on GitHub not readable ({ mv_kit_error }) - not compared| ).
+      ENDIF.
+    ENDIF.
+    " KIT_UPDATE: the kit's tools in the local package P_KITPKG (abapGit repository P_KITURL)
+    CHECK p_kitupd = abap_true OR p_kitonl = abap_true.
+    CHECK abapgit_installed( ) = abap_true.
+    " the former package ZAIK is registered with the same repository: abapGit would pull the tools
+    " into it - remove it first (UNINST_AIK)
+    IF p_kitpkg <> c_aik_package AND package_exists( c_aik_package ) = abap_true
+       AND repo_registered( c_aik_package ) = abap_true.
+      add( i_prio = 3 i_kind = c_install i_category = 'KIT_WAITING' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
+           i_info = |{ p_kitpkg } waits for UNINST_AIK: package { c_aik_package } is registered in abapGit with the | &&
+                    |kit's repository| ).
       RETURN.
     ENDIF.
+    DATA(lv_package) = kit_package_state( ).
+    CHECK lv_package IS NOT INITIAL.
+    IF lv_package CP 'ERROR:*'.
+      add( i_prio = 3 i_kind = c_install i_category = 'KIT_UPDATE' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
+           i_warn = abap_true i_info = |Tools of the kit ({ kit_url( ) }): { lv_package }| ).
+      RETURN.
+    ENDIF.
+    add( i_prio = 3 i_kind = c_install i_category = 'KIT_UPDATE' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
+         i_info = |Tools of the kit (app deployer, regression job, run log; { kit_url( ) }): { lv_package }|
+         i_action = 'Create, register, pull' ).
+  ENDMETHOD.
+
+
+  METHOD update_kit_package.
+    " local package below $TMP (no request), abapGit online repository (branch main), pull without
+    " popups. Objects of the repository found in another local package (e.g. the app deployer in $TMP)
+    " are moved by abapGit
+    DATA(lv_state) = kit_package_state( ).
     IF lv_state IS INITIAL.
       r = `Up to date`.
       RETURN.
     ENDIF.
-    DATA(lv_prog) = CONV progname( c_deployer ).
-    DATA lv_message TYPE string.
-    DATA lv_line    TYPE i.
-    DATA lv_word    TYPE string.
-    " attributes of an executable program (PROGRAM would take those of a not yet existing program)
-    DATA(ls_dir) = VALUE trdir( name = lv_prog subc = '1' fixpt = abap_true uccheck = abap_true ).
-    SYNTAX-CHECK FOR mt_deployer_src MESSAGE lv_message LINE lv_line WORD lv_word DIRECTORY ENTRY ls_dir.
-    IF sy-subrc <> 0.
-      r = |ERROR: source of { c_deployer } has a syntax error in line { lv_line }: { lv_message } - not installed|.
-      RETURN.
-    ENDIF.
     IF i_test = abap_true.
-      r = |{ COND string( WHEN lv_state = `missing` THEN `Create` ELSE `Update` ) } report { c_deployer } in $TMP | &&
-          |({ lines( mt_deployer_src ) } lines, syntax checked), not transported|.
+      r = |{ COND string( WHEN package_exists( p_kitpkg ) = abap_false THEN |Create local package { p_kitpkg } below $TMP, | ) }| &&
+          |{ COND string( WHEN repo_registered( p_kitpkg ) = abap_false THEN |register { kit_url( ) }, | ) }| &&
+          |pull (no request: local objects)|.
       RETURN.
     ENDIF.
-    IF lv_state = `missing`.
-      CALL FUNCTION 'RS_CORR_INSERT'
+    IF package_exists( p_kitpkg ) = abap_false.
+      DATA lo_package TYPE REF TO if_package.
+      DATA(ls_data) = VALUE scompkdtln( devclass   = p_kitpkg
+                                        ctext      = 'ABAP Installation Kit: app deployer, regression job, run log'
+                                        parentcl   = '$TMP'
+                                        dlvunit    = 'LOCAL'
+                                        language   = 'E'
+                                        masterlang = 'E'
+                                        as4user    = sy-uname ).
+      cl_package_factory=>create_new_package(
         EXPORTING
-          object          = lv_prog
-          object_class    = 'ABAP'
-          mode            = 'INSERT'
-          global_lock     = abap_true
-          devclass        = '$TMP'
-          master_language = sy-langu
-          suppress_dialog = abap_true
+          i_reuse_deleted_object = abap_true
+          i_suppress_dialog      = abap_true
+        IMPORTING
+          e_package              = lo_package
+        CHANGING
+          c_package_data         = ls_data
         EXCEPTIONS
-          OTHERS          = 1.
+          OTHERS                 = 1 ).
       IF sy-subrc <> 0.
-        r = |ERROR: object directory entry for { c_deployer } in $TMP not created (RS_CORR_INSERT rc { sy-subrc })|.
+        r = |ERROR: package { p_kitpkg } not created: { last_message( ) }|.
         RETURN.
       ENDIF.
+      lo_package->save( EXPORTING i_suppress_dialog = abap_true EXCEPTIONS OTHERS = 1 ).
+      IF sy-subrc <> 0.
+        r = |ERROR: package { p_kitpkg } not saved: { last_message( ) }|.
+        RETURN.
+      ENDIF.
+      lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 0 ).
+      COMMIT WORK.
+      r = |Package { p_kitpkg } created / |.
     ENDIF.
-    INSERT REPORT lv_prog FROM mt_deployer_src PROGRAM TYPE '1' FIXED-POINT ARITHMETIC abap_true.
-    IF sy-subrc <> 0.
-      r = |ERROR: INSERT REPORT { c_deployer } rc { sy-subrc }|.
+    DATA(lv_pool) = git_pool( ).
+    IF lv_pool IS INITIAL.
+      r = |{ r }ERROR: { mv_pool_error }|.
       RETURN.
     ENDIF.
-    COMMIT WORK.
-    r = |{ COND string( WHEN lv_state = `missing` THEN `Created` ELSE `Updated` ) } in $TMP ({ lines( mt_deployer_src ) } lines)|.
+    DATA(lv_error) = ``.
+    DATA(lv_empty) = ``.
+    DATA(lv_url)   = kit_url( ).
+    IF repo_registered( p_kitpkg ) = abap_false.
+      PERFORM repo_register IN PROGRAM (lv_pool) USING p_kitpkg lv_url lv_empty lv_empty CHANGING lv_error.
+      IF lv_error IS NOT INITIAL.
+        r = |{ r }ERROR: not registered: { lv_error }|.
+        RETURN.
+      ENDIF.
+      r = |{ r }registered / |.
+    ENDIF.
+    DATA lt_messages TYPE string_table.
+    DATA lv_status   TYPE sy-msgty.
+    DATA lv_trkorr   TYPE trkorr.
+    PERFORM repo_pull IN PROGRAM (lv_pool) USING p_kitpkg lv_trkorr lv_empty lv_empty
+                                           CHANGING lt_messages lv_status lv_error.
+    IF lv_error IS NOT INITIAL.
+      r = |{ r }ERROR: pull: { lv_error }|.
+      RETURN.
+    ENDIF.
+    DATA(lv_errors) = 0.
+    LOOP AT lt_messages INTO DATA(lv_message) WHERE table_line CP 'E *' OR table_line CP 'A *'.
+      lv_errors += 1.
+      add( i_prio = 3 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
+           i_info = lv_message ).
+    ENDLOOP.
+    r = COND #( WHEN lv_errors > 0 THEN |{ r }ERROR: pulled with { lv_errors } error(s), see PULL_LOG|
+                ELSE |{ r }pulled| ).
+  ENDMETHOD.
+
+
+  METHOD find_deployer.
+    " the launchpad and SU24 steps need the app deployer - it comes with the kit's package (KIT_UPDATE)
+    CHECK NOT line_exists( mt_issues[ category = 'DEPLOYER' ] ).
+    DATA(lv_prog) = CONV progname( c_deployer ).
+    SELECT SINGLE @abap_true FROM trdir WHERE name = @lv_prog INTO @DATA(lv_exists).
+    CHECK lv_exists = abap_false.
+    add( i_prio = 2 i_kind = i_kind i_category = 'DEPLOYER' i_object = 'PROG' i_name = CONV #( c_deployer )
+         i_warn = abap_true
+         i_info = |App deployer { c_deployer } missing: it comes with the kit's package { p_kitpkg } (KIT_UPDATE) - | &&
+                  |the launchpad and SU24 steps follow after it| ).
   ENDMETHOD.
 
 
@@ -5608,8 +5792,8 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = set_language_version( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'WORKLIST'.
         lv_result = delete_worklist( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'DEPLOYER'.
-        lv_result = install_deployer( i_test ).
+      WHEN 'KIT_UPDATE'.
+        lv_result = update_kit_package( i_test ).
       WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING' OR 'SU24_UPDATE' OR 'ROLE_UPDATE' OR 'BCAT_UPDATE' OR 'USER_ASSIGN'.
         lv_result = deployer_item( i_category = cs_issue-category i_object = cs_issue-object
                                    i_name = cs_issue-obj_name i_test = i_test ).
@@ -5663,6 +5847,11 @@ CLASS lcl_kit IMPLEMENTATION.
     " rest of the root tree (Fiori and authorization content); the empty root package stays for a new installation.
     DATA lt_waiting TYPE string_table.
 
+    " the kit itself first (KIT_OUTDATED, KIT_UPDATE): the app deployer removes the launchpad content
+    find_kit( ).
+    IF line_exists( mt_issues[ prio = 0 ] ).
+      RETURN.
+    ENDIF.
     IF repo_selected( ) = abap_false.
       add( i_prio = 0 i_kind = c_uninst i_category = 'UNINST_NONE' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = `Uninstall: select the repositories to remove (S_REPO, empty = all)` ).
@@ -6311,53 +6500,89 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD save.
-    " findings for callers (SUBMIT ... AND RETURN, e.g. from a test) - also without log table
+    " findings for callers (SUBMIT ... AND RETURN, e.g. from a test) - also without run log
     EXPORT issues = mt_issues TO MEMORY ID c_memory.
 
-    " findings log is optional: as a single source the report also runs without table ZAIK_FINDING
-    DATA lr_db  TYPE REF TO data.
-    DATA lv_ts  TYPE timestampl.
-    DATA lv_seq TYPE i.
-    FIELD-SYMBOLS <lt_db> TYPE STANDARD TABLE.
+    " run log (tables ZAIK_RUN, ZAIK_RUN_ITEM of the kit's package): optional - as a single source the
+    " report also runs without them, so no static reference. One row per run, one item per finding
+    DATA lr_head  TYPE REF TO data.
+    DATA lr_items TYPE REF TO data.
+    DATA lv_name  TYPE btcjob.
+    DATA lv_count TYPE btcjobcnt.
+    FIELD-SYMBOLS <ls_head>  TYPE any.
+    FIELD-SYMBOLS <lt_items> TYPE STANDARD TABLE.
 
-    SELECT SINGLE @abap_true FROM dd02l
-      WHERE tabname = @c_log_tab AND as4local = 'A'
-      INTO @DATA(lv_exists).
-    IF lv_exists = abap_false.
-      RETURN.
-    ENDIF.
+    SELECT COUNT(*) FROM dd02l
+      WHERE ( tabname = @c_run_tab OR tabname = @c_item_tab ) AND as4local = 'A'
+      INTO @DATA(lv_tables).
+    CHECK lv_tables = 2.
     TRY.
-        CREATE DATA lr_db TYPE STANDARD TABLE OF (c_log_tab).
-      CATCH cx_sy_create_data_error.
+        CREATE DATA lr_head TYPE (c_run_tab).
+        CREATE DATA lr_items TYPE STANDARD TABLE OF (c_item_tab).
+        IF mv_run_id IS INITIAL.
+          mv_run_id = cl_system_uuid=>create_uuid_x16_static( ).
+        ENDIF.
+      CATCH cx_sy_create_data_error cx_uuid_error.
         RETURN.
     ENDTRY.
-    ASSIGN lr_db->* TO <lt_db>.
-
-    GET TIME STAMP FIELD lv_ts.
+    ASSIGN lr_head->* TO <ls_head>.
+    ASSIGN lr_items->* TO <lt_items>.
+    IF sy-batch = abap_true.
+      CALL FUNCTION 'GET_JOB_RUNTIME_INFO'
+        IMPORTING
+          jobname  = lv_name
+          jobcount = lv_count
+        EXCEPTIONS
+          OTHERS   = 1.
+    ENDIF.
+    GET TIME STAMP FIELD DATA(lv_end).
+    DATA lv_summary TYPE ty_issue-info.
+    lv_summary = VALUE #( mt_issues[ category = 'SUMMARY' ]-info OPTIONAL ).
+    DATA(ls_run) = VALUE ty_run( run_id      = mv_run_id
+                                 parent_id   = p_parent
+                                 system_id   = sy-sysid
+                                 repo_url    = COND #( WHEN p_kitonl = abap_true THEN kit_url( ) ELSE p_url )
+                                 run_mode    = COND #( WHEN p_kitonl = abap_true THEN 'KIT_UPDATE'
+                                                       WHEN p_uninst = abap_true THEN 'UNINSTALL' ELSE 'INSTALL' )
+                                 stage       = COND #( WHEN p_lpusr = abap_true THEN 'USR'
+                                                       WHEN p_lpbas = abap_true THEN 'BAS' ELSE 'DEV' )
+                                 test_run    = p_test
+                                 started_at  = mv_started
+                                 finished_at = lv_end
+                                 verdict     = mv_light
+                                 errors      = mv_errors
+                                 warnings    = mv_warnings
+                                 open_steps  = mv_open
+                                 summary     = lv_summary
+                                 run_user    = sy-uname
+                                 job_name    = lv_name
+                                 job_count   = lv_count
+                                 trkorr      = p_trkorr ).
+    MOVE-CORRESPONDING ls_run TO <ls_head>.
     LOOP AT mt_issues INTO DATA(ls_issue).
-      lv_seq += 1.
-      DATA(ls_finding) = VALUE ty_finding( seqno     = lv_seq
-                                           prio      = ls_issue-prio
-                                           run_ts    = lv_ts
-                                           test_mode = p_test
-                                           status    = status_text( ls_issue )
-                                           kind      = ls_issue-kind
-                                           category  = ls_issue-category
-                                           object    = ls_issue-object
-                                           obj_name  = ls_issue-obj_name
-                                           devclass  = ls_issue-devclass
-                                           finding   = ls_issue-info
-                                           action    = ls_issue-action
-                                           outcome   = ls_issue-result
-                                           risk      = ls_issue-risk
-                                           explanation = ls_issue-explain ).
-      APPEND INITIAL LINE TO <lt_db> ASSIGNING FIELD-SYMBOL(<ls_db>).
-      MOVE-CORRESPONDING ls_finding TO <ls_db>.
+      DATA(lv_line) = sy-tabix.
+      APPEND INITIAL LINE TO <lt_items> ASSIGNING FIELD-SYMBOL(<ls_item>).
+      DATA(ls_item) = VALUE ty_run_item( run_id   = mv_run_id
+                                         line_no  = lv_line
+                                         prio     = ls_issue-prio
+                                         status   = status_text( ls_issue )
+                                         kind     = ls_issue-kind
+                                         category = ls_issue-category
+                                         object   = ls_issue-object
+                                         obj_name = ls_issue-obj_name
+                                         devclass = ls_issue-devclass
+                                         info     = ls_issue-info
+                                         action   = ls_issue-action
+                                         result   = ls_issue-result
+                                         risk     = ls_issue-risk ).
+      MOVE-CORRESPONDING ls_item TO <ls_item>.
     ENDLOOP.
-
     TRY.
-        DELETE FROM (c_log_tab).
-        INSERT (c_log_tab) FROM TABLE @<lt_db>.
+        " a click on a row saves the run again: same run, new state
+        DELETE FROM (c_item_tab) WHERE run_id = @mv_run_id.
+        DELETE FROM (c_run_tab) WHERE run_id = @mv_run_id.
+        INSERT (c_run_tab) FROM @<ls_head>.
+        INSERT (c_item_tab) FROM TABLE @<lt_items>.
         COMMIT WORK.
       CATCH cx_sy_dynamic_osql_error.
         ROLLBACK WORK.

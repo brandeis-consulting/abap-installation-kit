@@ -6,8 +6,9 @@ REPORT zaik_app_deployer.
 *& Deploys one Fiori app (OData V4 service binding) or application job
 *& catalog to the launchpad of an ABAP system with SAP's own APIs: what
 *& abapGit cannot deliver, and what the role administration usually
-*& does by hand. A stand-alone tool for the development system (copy it
-*& into $TMP, nothing depends on it) - e.g. in a sandbox or trial system
+*& does by hand. A stand-alone tool for the development system (the
+*& installer brings it into the local package $ZAIK; or copy it into
+*& $TMP; nothing depends on it) - e.g. in a sandbox or trial system
 *& where the developer is the administrator as well.
 *&
 *& Three steps, chosen by check box (one per run, one after the other,
