@@ -5178,7 +5178,9 @@ CLASS lcl_kit IMPLEMENTATION.
       ( `  TRY.` )
       ( `      li_repo->refresh( iv_drop_cache = abap_true ).` )
       ( `      lt_results = zcl_abapgit_repo_status=>calculate( li_repo ).` )
-      ( `      LOOP AT lt_results INTO ls_result WHERE rstate IS NOT INITIAL.` )
+      " lstate D: deleted in the system while the repository stayed registered (e.g. an uninstall
+      " that kept authorization objects for roles) - GitHub did not change, the pull restores it
+      ( `      LOOP AT lt_results INTO ls_result WHERE rstate IS NOT INITIAL OR lstate = 'D'.` )
       ( `        IF ls_result-filename CP '*.i18n.*'.` )
       ( `          cv_i18n = cv_i18n + 1.` )
       ( `        ELSE.` )
@@ -5898,10 +5900,17 @@ CLASS lcl_kit IMPLEMENTATION.
     " when nothing is left, every abapGit message is about an object that is gone anyway: API
     " release states (APIS) go with their object ("Object id ... does not exist"), DDLX/SRVB fail in
     " the first pass and go in the next - one summary row instead of two per object
-    IF lv_left = 0 AND lt_messages IS NOT INITIAL.
+    " - the same when only authorization objects that roles still use are left (UNINST_AUTH_KEPT)
+    DATA lt_kept TYPE string_table.
+    IF lv_left > 0.
+      auth_in_use( EXPORTING i_package = CONV #( i_name ) IMPORTING et_objects = lt_kept ).
+    ENDIF.
+    IF lv_left <= lines( lt_kept ) AND lt_messages IS NOT INITIAL.
       add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
            i_info = |{ lines( lt_messages ) } abapGit message(s) on objects deleted in a later pass | &&
-                    |or with their parent object ignored (harmless: nothing left)| ).
+                    |or with their parent object ignored (harmless: nothing left| &&
+                    |{ COND string( WHEN lv_left > 0
+                                    THEN | but { lv_left } authorization object(s) kept for roles| ) })| ).
     ELSE.
       LOOP AT lt_messages INTO DATA(lv_message).
         add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
