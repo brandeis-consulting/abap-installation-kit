@@ -167,8 +167,8 @@
 *&                zaik_install_and_repair.abap on GitHub (P_KITSRC): it
 *&                does not replace itself while it runs - copy the new
 *&                version, run again (P_KITCHK = space: no check)
-*&  KIT_UPDATE    its tools - app deployer ZAIK_APP_DEPLOYER, regression
-*&                job ZAIK_REGRESSION_JOB, run log ZAIK_RUN/_ITEM - are the
+*&  KIT_UPDATE    its tools - app deployer ZAIK_APP_DEPLOYER, run log
+*&                ZAIK_RUN/_ITEM - are the
 *&                abapGit repository of the kit (/src, P_KITURL) in the
 *&                local package P_KITPKG ($ZAIK below $TMP): created,
 *&                registered and pulled first (P_KITUPD; P_KITONL: only
@@ -262,8 +262,8 @@
 *& Run log (tables of the kit's package, written only if they exist):
 *& ZAIK_RUN one row per run (system, repository, mode INSTALL/UNINSTALL/
 *& KIT_UPDATE, Fiori stage, test run, start, end, VERDICT G/Y/R, errors,
-*& warnings, open steps, summary, user, job, request, PARENT_ID = run of
-*& the regression job), ZAIK_RUN_ITEM one row per finding (STATUS
+*& warnings, open steps, summary, user, job, request, PARENT_ID = P_PARENT
+*& of a caller), ZAIK_RUN_ITEM one row per finding (STATUS
 *& OPEN/HINT/TESTED/DONE/ERROR/WARNING, KIND, CATEGORY, object, package,
 *& INFO = what is wrong and why it matters, ACTION = the repair the
 *& report offers, RESULT = result of test run or repair). Evaluated by
@@ -413,10 +413,10 @@ PARAMETERS p_verify TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 " without a descriptor on GitHub)
 PARAMETERS p_desc TYPE string NO-DISPLAY.
 " the kit itself (KIT_CHECK, KIT_UPDATE): this report is a single source outside abapGit; its tools
-" (app deployer, regression job, run log) are the abapGit repository P_KITURL in the local package
+" (app deployer, run log) are the abapGit repository P_KITURL in the local package
 " P_KITPKG. P_KITCHK: compare this report with P_KITSRC (raw URL, empty = branch main of the kit's
 " repository) and stop when it differs. P_KITUPD: register and pull P_KITPKG first. P_KITONL: only
-" that (step 1 of the regression job). P_PARENT: run of the regression job this run belongs to
+" that (e.g. a scheduled agent before its runs). P_PARENT: run of a caller this run belongs to
 PARAMETERS p_kitchk TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 PARAMETERS p_kitupd TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 PARAMETERS p_kitonl TYPE abap_bool NO-DISPLAY.
@@ -1563,7 +1563,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_dialog) = xsdbool( sy-batch = abap_false AND p_nodisp = abap_false ).
     GET TIME STAMP FIELD mv_started.
 
-    " only the kit's own package (step 1 of the regression job): no project, no descriptor
+    " only the kit's own package (P_KITONL): no project, no descriptor
     IF p_kitonl = abap_true.
       mv_safe = abap_true.
       find_kit( ).
@@ -2397,13 +2397,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `package P_KITPKG (step KIT_UPDATE); the launchpad and SU24 steps run in it.`
       WHEN 'KIT_OUTDATED'   THEN `Stop: this report differs from installer/zaik_install_and_repair.abap on GitHub (branch ` &&
                                  `main, or P_KITSRC). It does not replace itself while it runs: copy the new version over ` &&
-                                 `the report (SE38/ADT, it stays where it is, e.g. $TMP), activate, run again. The regression ` &&
-                                 `job ZAIK_REGRESSION_JOB replaces it before it starts it. Switch off: P_KITCHK = space.`
+                                 `the report (SE38/ADT, it stays where it is, e.g. $TMP), activate, run again. ` &&
+                                 `Switch off: P_KITCHK = space.`
       WHEN 'KIT_CHECK'      THEN `Warning: the version of the kit on GitHub could not be read - this report was not ` &&
                                  `compared and runs as it is.`
       WHEN 'KIT_UPDATE'     THEN `Creates the local package P_KITPKG ($ZAIK, below $TMP) if missing, registers the kit's ` &&
                                  `repository (P_KITURL, branch main) in abapGit for it and pulls it: app deployer ` &&
-                                 `ZAIK_APP_DEPLOYER, regression job ZAIK_REGRESSION_JOB, run log tables ZAIK_RUN and ` &&
+                                 `ZAIK_APP_DEPLOYER, run log tables ZAIK_RUN and ` &&
                                  `ZAIK_RUN_ITEM. Every run does it first (P_KITUPD). Local objects: not transported, nothing ` &&
                                  `of the installed projects depends on them; an uninstall of a project does not touch them. ` &&
                                  `Reversible: abapGit uninstall of the package (deletes the run log).`
@@ -3356,7 +3356,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD find_kit.
     " KIT_OUTDATED: this report must be the version on GitHub - it does not replace itself while it
-    " runs (the regression job replaces it before it starts it). Copy the new version, then run again
+    " runs. Copy the new version, then run again
     IF p_kitchk = abap_true.
       DATA(lv_state) = kit_state( ).
       IF lv_state IS NOT INITIAL.
@@ -3389,7 +3389,7 @@ CLASS lcl_kit IMPLEMENTATION.
       RETURN.
     ENDIF.
     add( i_prio = 3 i_kind = c_install i_category = 'KIT_UPDATE' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
-         i_info = |Tools of the kit (app deployer, regression job, run log; { kit_url( ) }): { lv_package }|
+         i_info = |Tools of the kit (app deployer, run log; { kit_url( ) }): { lv_package }|
          i_action = 'Create, register, pull' ).
   ENDMETHOD.
 
@@ -3412,7 +3412,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF package_exists( p_kitpkg ) = abap_false.
       DATA lo_package TYPE REF TO if_package.
       DATA(ls_data) = VALUE scompkdtln( devclass   = p_kitpkg
-                                        ctext      = 'ABAP Installation Kit: app deployer, regression job, run log'
+                                        ctext      = 'ABAP Installation Kit: app deployer, run log'
                                         parentcl   = '$TMP'
                                         dlvunit    = 'LOCAL'
                                         language   = 'E'

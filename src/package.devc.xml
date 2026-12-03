@@ -3,7 +3,7 @@
  <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
   <asx:values>
    <DEVC>
-    <CTEXT>ABAP Installation Kit: app deployer, regression job, run log</CTEXT>
+    <CTEXT>ABAP Installation Kit: app deployer, run log</CTEXT>
    </DEVC>
   </asx:values>
  </asx:abap>
