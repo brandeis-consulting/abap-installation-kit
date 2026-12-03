@@ -5,7 +5,7 @@ first and every change recorded in your transport request. It also creates what 
 catalogs and apps, SU24 default values.
 
 Used by the [ABAP Processing Center](https://github.com/brandeis-consulting/abap-prc); usable for any project that
-follows the two contracts below.
+follows the [installation descriptor](#installation-descriptor) below.
 
 ## Contents
 
@@ -13,7 +13,6 @@ follows the two contracts below.
 | --- | --- |
 | [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) | The installer: one report, no DDIC objects, no text pool. Paste it into `$TMP` and run it. Not an abapGit object, so an uninstall never deletes it. |
 | [`installer/zaik_app_deployer.abap`](installer/zaik_app_deployer.abap) | The app deployer `ZAIK_APP_DEPLOYER`: checks, creates and deletes launchpad catalogs, launchpad apps and SU24 values. The installer installs it into `$TMP` itself (step `DEPLOYER`) and calls it; on its own it deploys one app without Git (values on the screen). |
-| [`src/`](src/) | The deployment descriptor contract (package `ZAIK`): enhancement spot `ZAIK_DEPLOYMENT_DESCRIPTORS` with one BAdI per object type. The installer installs it itself before the first project repository. |
 
 ## Install the kit
 
@@ -22,8 +21,10 @@ Requirements: an on-premise or private cloud ABAP system (tested on S/4HANA 2023
 
 1. SE38 (or ADT): create report `ZAIK_INSTALL_AND_REPAIR` in `$TMP`.
 2. Paste [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap), activate.
-3. Run it. Every field has F1 help. Nothing else is needed: the kit creates the contract package `ZAIK` (this
-   repository's `src/`) itself before the first project repository.
+3. Run it. Every field has F1 help. Nothing else is needed: the kit installs no objects of its own besides the
+   app deployer in `$TMP`, and the installed projects do not depend on it. If an earlier kit version installed
+   the package `ZAIK` (contract of the former BAdI deployment descriptors), the kit offers to delete it (critical
+   step `UNINST_AIK`) – only a hint while objects outside `ZAIK` still use it.
 
 To update the kit, paste the new version over the old one.
 
@@ -54,10 +55,8 @@ settings come from the installation descriptor (and can be passed with `SUBMIT`,
    If the default variant does not exist, ATC is left out with a warning.
 
 Uninstall works the same way (mode **Uninstall**, all repositories checked by default). Authorization objects
-that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the package
-`ZAIK` and the kit stay.
-
-**Deploy one app** shows only service binding, package for launchpad content, request and test run.
+that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the kit
+(the reports in `$TMP`) stays.
 
 ### Without dialog (job, tests)
 
@@ -81,7 +80,7 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
 1. **Split the project into repositories** below one root package, each repository with its own package
    (ABAP-PRC: Tools, Core, Demos, Tests below `ZABAP_PROCESSING_CENTER_ALL`).
 2. **Write the installation descriptor** `installer/installation-descriptor.json` in the entry repository, branch
-   `main` – see [Contract 1](#contract-1-installation-descriptor) and the
+   `main` – see [Installation descriptor](#installation-descriptor) and the
    [ABAP-PRC descriptor](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json):
    - `rootPackage`; the kit creates the package of every repository and the packages for Fiori and authorization content below
      it. `packages` (parent and `languageVersion` `abapCloud` / `standardAbap`) lists only packages whose ABAP
@@ -102,16 +101,12 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
    - `repositories` in installation order with `optional` and `dependsOn`; `launchpad` catalogs (and optionally
      role and business catalog for the Basis steps). No name patterns: the kit takes the project's object
      names from the file lists of the repositories.
-3. **Add deployment descriptors** for what abapGit cannot deliver – see
-   [Contract 2](#contract-2-deployment-descriptors). Example: the run app of ABAP-PRC, service binding
-   `ZUI_PRC_RUN_O4`, with class
-   [`ZCL_PRC_DEPL_APP_RUN`](https://github.com/brandeis-consulting/abap-prc/blob/main/src/zabap_prc_ac/zabap_prc_run_app/zcl_prc_depl_app_run.clas.abap)
-   and its BAdI implementation `ZPRC_DEPL_APP_RUN` (filter `SERVICE_BINDING = 'ZUI_PRC_RUN_O4'`): launchpad app
-   (catalog, semantic object, action, UI5 app, BSP, tile texts per language) and the SU24 values of the service
-   group. The kit creates them after the pull and deletes them on uninstall. Job catalogs work the same way with
-   `ZAIK_APP_JOB_DEPLOYMENT`
-   ([example](https://github.com/brandeis-consulting/abap-prc/blob/main/src/zabap_prc_ac/zabap_prc_cleanup_job/zcl_prc_depl_job_cleanup.clas.abap)).
-   Your repository then depends on this repository's package `ZAIK` (the kit installs it first).
+3. **Add the deployment data** for what abapGit cannot deliver to the same descriptor – keys `apps` and
+   `jobCatalogs`, see [Deployment data](#deployment-data-apps-and-jobcatalogs). Example: the apps of ABAP-PRC,
+   one entry per service binding with launchpad app (catalog, semantic object, action, UI5 app, BSP, tile texts
+   per language) and the SU24 values of the service group, and the cleanup job catalog with its SU24 values. The
+   kit creates them after the pull (once the service binding or job catalog exists below the root package) and
+   deletes them on uninstall. Your repositories need no object of the kit.
 4. **Run the kit** with your entry repository as **Entry repository (GitHub)**. Without a published descriptor you
    can pass it as JSON (`SUBMIT ... WITH p_desc = ...`).
 5. **Single apps without Git:** run `ZAIK_APP_DEPLOYER` (copy it into `$TMP` like the installer) with service
@@ -129,34 +124,71 @@ The kit never asks for or stores GitHub credentials. Public repositories need no
 - The installation descriptor of a private entry repository cannot be read via `raw.githubusercontent.com`; the
   kit then reads it through abapGit, or you pass it with `p_desc`.
 
-## Contract 1: installation descriptor
+## Installation descriptor
 
 A file `installer/installation-descriptor.json` in the project's entry repository (branch `main`): root package,
 packages for Fiori and authorization content, package structure with the ABAP language version of every package, repositories in
-installation order (required or optional), launchpad catalogs, optional template packages. Packages that are
+installation order (required or optional), launchpad catalogs, optional template packages, and the deployment data
+of apps and job catalogs (`apps`, `jobCatalogs`). Packages that are
 repository packages or packages for Fiori and authorization content need not be listed; `packages` is only needed for a package
 with another ABAP language version than its parent (abapGit creates subpackages with the parent's version).
 Example:
 [ABAP-PRC](https://github.com/brandeis-consulting/abap-prc/blob/main/installer/installation-descriptor.json).
 
-## Contract 2: deployment descriptors
+### Deployment data: apps and jobCatalogs
 
-One BAdI implementation next to each object, filter = object name:
+What abapGit cannot deliver is described in the installation descriptor, one entry per object:
 
-| Object | BAdI | Filter | Interface | Describes |
-| --- | --- | --- | --- | --- |
-| Service binding | `ZAIK_FIORI_APP_DEPLOYMENT` | `SERVICE_BINDING` | `ZIF_AIK_FIORI_APP_DEPLOYMENT` | launchpad app, SU24 values of the service group |
-| Application job catalog | `ZAIK_APP_JOB_DEPLOYMENT` | `JOB_CATALOG` | `ZIF_AIK_APP_JOB_DEPLOYMENT` | SU24 values of the job catalog |
+| Key | Object (key field) | Describes |
+| --- | --- | --- |
+| `apps` | Service binding (`serviceBinding`) | `launchpadApp`: `catalog`, `semanticObject`, `action`, `ui5AppId`, `bsp`, `texts` (`langu`, `title`, `subtitle`); `su24`: SU24 values of the service group |
+| `jobCatalogs` | Application job catalog (`jobCatalog`) | `su24`: SU24 values of the job catalog |
 
-The installer knows these BAdIs explicitly; a new kind of object needs a new installer version.
+`su24` has `object` (`G4BA` or `SAJC`), `name` and `authorizations` – per authorization object `object`, `okflag`
+and optional `fields` (`field`, `values`). The catalog of a launchpad app must be listed in `launchpad.catalogs`
+(id and titles per language). An entry counts only when its service binding or job catalog exists below the root
+package. Example:
+
+```json
+"apps": [
+  {
+    "serviceBinding": "ZUI_PRC_PROCESSED_MESSAGES_O4",
+    "launchpadApp": {
+      "catalog": "ZABAP_PROCESSING_CENTER",
+      "semanticObject": "ABAP_PRC_ProcessedMessage",
+      "action": "show",
+      "ui5AppId": "abap.processing_center.processed_message",
+      "bsp": "ZUIPRCPROCMSG",
+      "texts": [ { "langu": "E", "title": "Processing Center", "subtitle": "Processed Message" } ]
+    },
+    "su24": {
+      "object": "G4BA",
+      "name": "ZUI_PRC_PROCESSED_MESSAGES_O4",
+      "authorizations": [
+        { "object": "S_START", "okflag": "X" },
+        { "object": "ZPRC_PROC", "okflag": "Y",
+          "fields": [ { "field": "ACTVT", "values": [ "03", "16" ] }, { "field": "ZPRCNAME" } ] }
+      ]
+    }
+  }
+],
+"jobCatalogs": [
+  {
+    "jobCatalog": "ZAJC_PRC_CLEANUP_JOB",
+    "su24": { "object": "SAJC", "name": "ZAJC_PRC_CLEANUP_JOB", "authorizations": [ { "object": "S_START", "okflag": "X" } ] }
+  }
+]
+```
+
+The app deployer `ZAIK_APP_DEPLOYER` creates and deletes this content; the installer passes it the entries of the objects found below the root package as JSON and reads its result rows back.
 
 ## Modes
 
-- **Install / update / repair** – one engine: an installation is a repair of an empty system.
-- **Uninstall** – repositories in reverse order, launchpad content first. The contract package `ZAIK` stays (other
-  projects may use it).
-- **Deploy one app** – launchpad app and SU24 values of a single service binding from its deployment descriptor,
-  without Git.
+- **Install / update / repair** – one engine: an installation is a repair of an empty system. It also removes the
+  package `ZAIK` of earlier kit versions once nothing uses it any more (`UNINST_AIK`).
+- **Uninstall** – repositories in reverse order, launchpad content first.
+
+A single app without Git (e.g. while developing it): run `ZAIK_APP_DEPLOYER` on its own.
 
 F1 on every field explains what happens, whether it is critical, reversible and transported.
 

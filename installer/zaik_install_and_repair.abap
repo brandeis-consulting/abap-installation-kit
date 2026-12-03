@@ -10,12 +10,6 @@
 *& the installation descriptor of the project (example: ABAP-PRC,
 *& installation.md in its documentation).
 *&
-*& Contract of the deployment descriptors: package ZAIK (repository
-*& abap-installation-kit, folder src). In install mode the kit creates
-*& ZAIK (parent P_AIKPAR) and pulls it before the first project
-*& repository; every project repository waits for it. It is shared by
-*& all projects and stays on uninstall.
-*&
 *& Installation descriptor: installer/installation-descriptor.json in
 *& the entry repository (P_URL), read via HTTPS from
 *& raw.githubusercontent.com (branch main), else through abapGit. It
@@ -23,18 +17,16 @@
 *& content, optional template packages, the package structure with the ABAP language version
 *& of every package, the repositories (order = installation order,
 *& optional or required, dependencies), the launchpad catalogs, role
-*& and business catalog. The project's object names come from the file
-*& lists of the repositories (abapGit), not from the descriptor.
-*& P_DESC (SUBMIT only) passes the descriptor as JSON instead.
+*& and business catalog, and the deployment data of apps and job
+*& catalogs (keys apps and jobCatalogs). The project's object names come
+*& from the file lists of the repositories (abapGit), not from the
+*& descriptor. P_DESC (SUBMIT only) passes the descriptor as JSON instead.
 *&
 *& Modes: "Install / update / repair" (one engine: an installation is a
-*& repair of an empty system), "Uninstall" or "Deploy one app" (P_DEPL:
-*& launchpad app and SU24 values of one service binding P_SRVB from its
-*& deployment descriptor - no Git, the installation descriptor only
-*& gives defaults and catalog titles if readable). Visible settings:
-*& entry repository, root package (or service binding and package for
-*& launchpad content), repositories, request, test run, P_FORCE. All
-*& other settings are not on the screen (SUBMIT only, values from the
+*& repair of an empty system) or "Uninstall". A single app without Git:
+*& report ZAIK_APP_DEPLOYER (see below). Visible settings: entry
+*& repository, root package, repositories, request, test run, P_FORCE.
+*& All other settings are not on the screen (SUBMIT only, values from the
 *& descriptor); F1 on every field explains what happens.
 *&
 *& Flow: the kit always checks everything (read only). Dialog: the
@@ -166,16 +158,14 @@
 *&
 *& Single source: no text pool and no DDIC objects needed - copy the
 *& source into any system (like abapGit standalone) and run it. The
-*& abapGit API is called from a subroutine pool generated at runtime and
-*& the deployment descriptors via a dynamic GET BADI, so the kit has no static
-*& dependency on abapGit or on the installed repositories.
+*& abapGit API is called from a subroutine pool generated at runtime, so
+*& the kit has no static dependency on abapGit or on the installed
+*& repositories - and the installed repositories none on the kit.
 *&
-*& Deployment data (launchpad app, SU24 values) comes first from the
+*& Deployment data (launchpad app, SU24 values) comes only from the
 *& installation descriptor, keys apps (per service binding) and
-*& jobCatalogs (per application job catalog); a BAdI deployment
-*& descriptor is read only for an object not listed there. The BAdIs
-*& are being phased out: productive code should not depend on the kit.
-*& Checking, creating and deleting this content is done by the app
+*& jobCatalogs (per application job catalog); productive code does not
+*& depend on the kit. Checking, creating and deleting this content is done by the app
 *& deployer ZAIK_APP_DEPLOYER (installer/zaik_app_deployer.abap, $TMP
 *& like the kit; usable alone for one app without Git). The kit installs
 *& it itself (step DEPLOYER) and calls it with the content as JSON.
@@ -183,7 +173,8 @@
 *& Git problems (caused by partial or failed pulls):
 *&  ORPHAN_TADIR  TADIR entry without object (SMIM without MIME folder,
 *&                DCLS without source, package without TDEVC, SOTR
-*&                without OTR texts, ...)
+*&                without OTR texts, ...); locked in an open request (the
+*&                request records the deletion): hint, removed after release
 *&  DRAFT_NOTADIR source without TADIR (e.g. MDE that ADT cannot delete)
 *&  NO_PACKAGE    TADIR entry without valid package
 *&  LANG_DASH     ABAP language version '-' (abapGit setting "Ignore")
@@ -199,14 +190,11 @@
 *&                proposals) and whether P_USER has them - read only
 *&  AUTH_REQUEST  ready-to-send request for the role administration
 *&                (Basis) when P_USER lacks authorizations
-*& Content abapGit cannot deliver (defined by the deployment descriptors,
-*& BAdIs of enhancement spot ZAIK_DEPLOYMENT_DESCRIPTORS that this kit
-*& knows explicitly - method DEPLOYMENTS: ZAIK_FIORI_APP_DEPLOYMENT,
-*& filter SERVICE_BINDING: launchpad app and SU24 of a service binding;
-*& ZAIK_APP_JOB_DEPLOYMENT, filter JOB_CATALOG: SU24 of a job catalog;
-*& one BAdI implementation per object with filter = object name; a new
-*& kind needs a new kit version; catalogs from the installation
-*& descriptor; created with SAP's own APIs, in P_TRKORR):
+*& Content abapGit cannot deliver (defined by the installation
+*& descriptor: apps - launchpad app and SU24 of a service binding;
+*& jobCatalogs - SU24 of a job catalog; launchpad.catalogs - technical
+*& catalogs; created with SAP's own APIs by the app deployer, in
+*& P_TRKORR):
 *&  LP_CATALOG    technical launchpad catalog (UIAC) missing
 *&  LP_APP        launchpad app descriptor item (UIAD) missing
 *&  GW_CACHE      after a pull/uninstall: gateway cache and UI5 app
@@ -215,11 +203,15 @@
 *&                catalog that no longer exist (hint)
 *&  SU24_MISSING  SU24 default values of an application missing
 *&  SU24_WAITING  application not registered yet (activate the binding)
-*&  CONTENT       which objects have a deployment descriptor (every run)
-*&  CONTENT_ERROR deployment descriptor not callable (e.g. two implementations)
-*&  BADI_MISSING  the BAdI of a deployment descriptor does not exist (yet)
-*&  DEPL_SRVB     deploy mode: service binding P_SRVB missing or without
-*&                deployment descriptor
+*&  CONTENT       which objects have deployment data (every run)
+*&  CONTENT_ERROR content that cannot be created (e.g. an app in a
+*&                catalog the descriptor does not name; app deployer)
+*& Clean-up of earlier kit versions:
+*&  UNINST_AIK    package ZAIK (contract of the former BAdI deployment
+*&                descriptors) still installed: deleted with its objects
+*&                and abapGit registration (CRITICAL, abapGit API, in
+*&                P_TRKORR); only a hint while objects outside ZAIK still
+*&                use it (BAdI implementations, references to ZIF_AIK_*)
 *& Basis steps (optional: P_BASIS, in dialog asked at the start - on
 *& uninstall the question is whether the kit's role goes as well):
 *&  BASIS_ROLE    role P_ROLE with the technical catalog(s), SU24
@@ -269,18 +261,17 @@ DATA gv_load     TYPE abap_bool.      " descriptor requested on the screen ("Loa
 " Single source: all labels are set in INITIALIZATION (no text pool, no
 " DDIC objects needed), so the report can be copied into any system.
 " Order on the screen: project (entry repository, Load, repositories), mode, execution.
-" MODIF ID PRJ: install and uninstall only; DEP: deploy mode only; RUN: not in deploy mode
 SELECTION-SCREEN BEGIN OF BLOCK b0 WITH FRAME TITLE t_b00.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_url FOR FIELD p_url MODIF ID prj.
-    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 38 LOWER CASE MODIF ID prj
+    SELECTION-SCREEN COMMENT 1(31) t_url FOR FIELD p_url.
+    PARAMETERS p_url TYPE c LENGTH 132 VISIBLE LENGTH 38 LOWER CASE
                      DEFAULT 'https://github.com/brandeis-consulting/abap-prc'.
     " reads the installation descriptor of the entry repository again (repositories, defaults)
-    SELECTION-SCREEN PUSHBUTTON 73(10) b_load USER-COMMAND load MODIF ID prj.
+    SELECTION-SCREEN PUSHBUTTON 73(10) b_load USER-COMMAND load.
   SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_all FOR FIELD p_all MODIF ID prj.
-    PARAMETERS p_all TYPE devclass MODIF ID prj.
+    SELECTION-SCREEN COMMENT 1(31) t_all FOR FIELD p_all.
+    PARAMETERS p_all TYPE devclass.
   SELECTION-SCREEN END OF LINE.
   " repositories of the installation descriptor, one check box each - only after Load or Enter
   " (labels and visibility from the descriptor of P_URL; in install mode the required ones are
@@ -328,22 +319,9 @@ SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE t_b01.
     PARAMETERS p_uninst RADIOBUTTON GROUP mode.
     SELECTION-SCREEN COMMENT 3(60) t_uninst FOR FIELD p_uninst.
   SELECTION-SCREEN END OF LINE.
-  SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_depl RADIOBUTTON GROUP mode.
-    SELECTION-SCREEN COMMENT 3(60) t_depl FOR FIELD p_depl.
-  SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b1.
 
 SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_srvb FOR FIELD p_srvb MODIF ID dep.
-    PARAMETERS p_srvb TYPE c LENGTH 40 MODIF ID dep.
-  SELECTION-SCREEN END OF LINE.
-  " deploy mode: the package for the launchpad content (otherwise from the installation descriptor)
-  SELECTION-SCREEN BEGIN OF LINE.
-    SELECTION-SCREEN COMMENT 1(31) t_facnac FOR FIELD p_facnac MODIF ID dep.
-    PARAMETERS p_facnac TYPE devclass MODIF ID dep.
-  SELECTION-SCREEN END OF LINE.
   SELECTION-SCREEN BEGIN OF LINE.
     SELECTION-SCREEN COMMENT 1(31) t_trkorr FOR FIELD p_trkorr.
     PARAMETERS p_trkorr TYPE trkorr.
@@ -352,10 +330,9 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE t_b02.
     PARAMETERS p_test AS CHECKBOX DEFAULT abap_true.
     SELECTION-SCREEN COMMENT 3(60) t_test FOR FIELD p_test.
   SELECTION-SCREEN END OF LINE.
-  " deploy mode has no critical steps: nothing to force there
   SELECTION-SCREEN BEGIN OF LINE.
-    PARAMETERS p_force AS CHECKBOX DEFAULT abap_false MODIF ID run.
-    SELECTION-SCREEN COMMENT 3(70) t_force FOR FIELD p_force MODIF ID run.
+    PARAMETERS p_force AS CHECKBOX DEFAULT abap_false.
+    SELECTION-SCREEN COMMENT 3(70) t_force FOR FIELD p_force.
   SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b2.
 
@@ -371,9 +348,9 @@ PARAMETERS p_nodisp TYPE abap_bool NO-DISPLAY.
 PARAMETERS p_tplac TYPE devclass NO-DISPLAY.
 PARAMETERS p_tplnac TYPE devclass NO-DISPLAY.
 PARAMETERS p_fac TYPE devclass NO-DISPLAY.
+PARAMETERS p_facnac TYPE devclass NO-DISPLAY.
 SELECT-OPTIONS s_root FOR tdevc-devclass NO INTERVALS NO-DISPLAY.
 SELECT-OPTIONS s_pref FOR tadir-obj_name NO INTERVALS NO-DISPLAY.
-PARAMETERS p_aikpar TYPE devclass NO-DISPLAY.
 " Basis steps (optional, usually the role administration does them): BASIS_ROLE, BASIS_USER, BASIS_BCAT;
 " business catalog: proposal of the descriptor, empty = none, local in this client only
 PARAMETERS p_basis TYPE abap_bool NO-DISPLAY.
@@ -825,7 +802,7 @@ CLASS lcl_kit DEFINITION FINAL.
            tt_inactive TYPE STANDARD TABLE OF dwinactiv WITH EMPTY KEY,
            tt_devclass TYPE STANDARD TABLE OF devclass WITH EMPTY KEY,
            " content beyond abapGit: launchpad catalogs (installation descriptor), apps and SU24 values
-           " (deployment descriptors, BAdI result taken over by component names)
+           " (installation descriptor, keys apps and jobCatalogs)
            BEGIN OF ty_c_text,
              langu    TYPE string,
              title    TYPE string,
@@ -865,34 +842,19 @@ CLASS lcl_kit DEFINITION FINAL.
              apps     TYPE STANDARD TABLE OF ty_c_app WITH EMPTY KEY,
              su24     TYPE STANDARD TABLE OF ty_c_su24 WITH EMPTY KEY,
            END OF ty_content,
-           " result of one deployment descriptor (BAdI method GET_DESCRIPTOR), taken over by component
-           " names - a component the BAdI result does not have stays empty
+           " deployment data of one object (installation descriptor: apps - launchpad app and SU24,
+           " jobCatalogs - SU24), taken over by component names
            BEGIN OF ty_c_descriptor,
              launchpad_app TYPE ty_c_app,
              su24          TYPE ty_c_su24,
            END OF ty_c_descriptor,
-           " deployment descriptor of one service binding or job catalog of the installation
+           " deployment data of one service binding or job catalog of the installation
            BEGIN OF ty_c_object,
              object     TYPE trobjtype,
              obj_name   TYPE sobj_name,
              devclass   TYPE devclass,
              descriptor TYPE ty_c_descriptor,
-             source     TYPE string,          " JSON = installation descriptor, BADI = deployment descriptor
            END OF ty_c_object,
-           BEGIN OF ty_c_error,
-             object   TYPE trobjtype,
-             obj_name TYPE sobj_name,
-             text     TYPE string,
-           END OF ty_c_error,
-           " kind of deployment descriptor this kit knows: object type, BAdI and filter name - fixed
-           " contract, explicit code per kind (method DEPLOYMENTS)
-           BEGIN OF ty_deployment,
-             kind   TYPE string,
-             object TYPE trobjtype,
-             badi   TYPE badi_name,
-             filter TYPE string,
-           END OF ty_deployment,
-           tt_deployment TYPE STANDARD TABLE OF ty_deployment WITH EMPTY KEY,
            " choice in a selection popup (repositories, steps)
            BEGIN OF ty_choice,
              sel  TYPE c LENGTH 1,
@@ -910,12 +872,10 @@ CLASS lcl_kit DEFINITION FINAL.
                c_follow  TYPE string VALUE `Follow-up`,
                c_tool    TYPE string VALUE `Tool`,
                c_log_tab TYPE tabname VALUE 'ZAIK_FINDING',
-               " contract of the deployment descriptors (enhancement spot ZAIK_DEPLOYMENT_DESCRIPTORS):
-               " own repository, installed by the kit before the first project repository, shared by
-               " all projects - never uninstalled with a project
-               c_aik_name    TYPE string VALUE `Installation kit`,
-               c_aik_url     TYPE string VALUE `https://github.com/brandeis-consulting/abap-installation-kit`,
+               " package of the former BAdI contract (enhancement spot ZAIK_DEPLOYMENT_DESCRIPTORS,
+               " interfaces ZIF_AIK_*) that earlier kit versions installed - removed by UNINST_AIK
                c_aik_package TYPE devclass VALUE 'ZAIK',
+               c_aik_spot    TYPE enhspotname VALUE 'ZAIK_DEPLOYMENT_DESCRIPTORS',
                c_memory  TYPE c LENGTH 30 VALUE 'ZAIK_INSTALL_AND_REPAIR',
                c_open    TYPE c LENGTH 4 VALUE '@5C@',
                c_done    TYPE c LENGTH 4 VALUE '@5B@',
@@ -947,11 +907,9 @@ CLASS lcl_kit DEFINITION FINAL.
     DATA mv_content_read  TYPE abap_bool.
     DATA mv_content_error TYPE string.
     DATA mv_content_sources TYPE string.
-    " deployment descriptors of the whole installation, read once per run (before anything is deleted)
+    " deployment data of the whole installation, read once per run (before anything is deleted)
     DATA mt_descriptors    TYPE STANDARD TABLE OF ty_c_object WITH EMPTY KEY.
     DATA mv_desc_read      TYPE abap_bool.
-    DATA mt_content_errors TYPE STANDARD TABLE OF ty_c_error WITH EMPTY KEY.
-    DATA mt_badi_missing   TYPE STANDARD TABLE OF ty_c_error WITH EMPTY KEY.
     " selected repositories (names in upper case)
     DATA mt_repo_sel TYPE string_table.
     " execution: SAFE steps (dialog, P_SAFE, P_FORCE), explicit go for CRITICAL categories (S_GO,
@@ -1025,13 +983,13 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS find_g4ba_not_published.
     METHODS find_su24_empty.
     METHODS find_app_auth.
-    " content from the deployment descriptors (BAdIs known to the kit): launchpad and SU24
-    METHODS deployments RETURNING VALUE(rt) TYPE tt_deployment.
+    " content from the installation descriptor (keys apps, jobCatalogs): launchpad and SU24
     METHODS read_descriptors.
-    " deploy mode (P_DEPL): one service binding
-    METHODS detect_deploy.
     METHODS content_root RETURNING VALUE(r) TYPE devclass.
-    METHODS add_content_findings IMPORTING i_kind TYPE string.
+    " package ZAIK of earlier kit versions (former BAdI contract): users outside ZAIK, removal
+    METHODS find_aik_package.
+    METHODS aik_users RETURNING VALUE(rt) TYPE string_table.
+    METHODS uninstall_aik IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS content RETURNING VALUE(rs) TYPE ty_content.
     METHODS content_of IMPORTING i_root     TYPE devclass
                        EXPORTING es_content TYPE ty_content
@@ -1227,10 +1185,7 @@ CLASS lcl_kit IMPLEMENTATION.
     t_b01    = 'Mode'.
     t_inst   = 'Install, update or repair'.
     t_uninst = 'Uninstall (deletes objects and data)'.
-    t_depl   = 'Deploy one app (launchpad, SU24) of a service binding'.
     t_b02    = 'Execution'.
-    t_srvb   = 'Service binding'.
-    t_facnac = 'Package for launchpad content'.
     t_trkorr = 'Record changes in request'.
     t_test   = 'Test run only (nothing is changed)'.
     t_force  = 'Do everything needed, incl. CRITICAL steps (no questions)'.
@@ -1307,19 +1262,12 @@ CLASS lcl_kit IMPLEMENTATION.
     IF lt_repos IS NOT INITIAL.
       gv_repo_key = lv_repo_key.
     ENDIF.
-    " only the fields of the chosen mode. Deploy mode: service binding and the package for launchpad
-    " content instead of the project, no P_FORCE (no critical steps)
     LOOP AT SCREEN INTO DATA(ls_screen).
-      IF ( ( ls_screen-group1 = 'PRJ' OR ls_screen-group1 = 'RUN' ) AND p_depl = abap_true )
-         OR ( ls_screen-group1 = 'DEP' AND p_depl = abap_false ).
-        ls_screen-active = 0.
-        MODIFY SCREEN FROM ls_screen.
-      ENDIF.
-      " repository lines: only as many as the descriptor has, not in deploy mode; required ones
-      " cannot be deselected when installing
+      " repository lines: only as many as the descriptor has; required ones cannot be deselected
+      " when installing
       IF ( ls_screen-name CP 'P_R+' OR ls_screen-name CP 'T_R+' ) AND ls_screen-name+3(1) CA '12345678'.
         DATA(lv_line) = CONV i( ls_screen-name+3(1) ).
-        IF p_depl = abap_true OR lv_line > lines( lt_repos ).
+        IF lv_line > lines( lt_repos ).
           ls_screen-active = 0.
         ELSEIF ls_screen-name(1) = 'P' AND p_inst = abap_true AND lt_repos[ lv_line ]-optional = abap_false.
           ls_screen-input = 0.
@@ -1340,23 +1288,18 @@ CLASS lcl_kit IMPLEMENTATION.
     ELSEIF sscrfields-ucomm IS INITIAL.
       gv_load = abap_true.    " Enter
     ENDIF.
-    " a run needs the repositories of the descriptor on the screen (deploy mode works without)
+    " a run needs the repositories of the descriptor on the screen
     " (SUBMIT and jobs pass S_REPO instead)
-    IF sscrfields-ucomm = 'ONLI' AND gv_load = abap_false AND p_depl = abap_false
+    IF sscrfields-ucomm = 'ONLI' AND gv_load = abap_false
        AND sy-batch = abap_false AND sy-calld = abap_false.
       MESSAGE `Read the installation descriptor first: button Load (or Enter)` TYPE 'E'.
     ENDIF.
     " a real run in a root package with change recording needs a request: every change is recorded
     CHECK sscrfields-ucomm = 'ONLI'.
-    IF p_depl = abap_true AND p_srvb IS INITIAL.
-      MESSAGE `Deploy one app: enter the service binding` TYPE 'E'.
-    ENDIF.
-    " deploy mode: the launchpad content goes to P_FACNAC
-    DATA(lv_package) = COND devclass( WHEN p_depl = abap_true THEN p_facnac ELSE p_all ).
-    CHECK p_test = abap_false AND p_trkorr IS INITIAL AND lv_package IS NOT INITIAL.
-    SELECT SINGLE korrflag FROM tdevc WHERE devclass = @lv_package INTO @DATA(lv_record).
+    CHECK p_test = abap_false AND p_trkorr IS INITIAL AND p_all IS NOT INITIAL.
+    SELECT SINGLE korrflag FROM tdevc WHERE devclass = @p_all INTO @DATA(lv_record).
     IF lv_record = abap_true.
-      MESSAGE |Package { lv_package } records changes: enter a request (or start a test run)| TYPE 'E'.
+      MESSAGE |Package { p_all } records changes: enter a request (or start a test run)| TYPE 'E'.
     ENDIF.
   ENDMETHOD.
 
@@ -1372,36 +1315,26 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_what = `Checks the installation against the installation descriptor and the GitHub repositories, then ` &&
                   `installs what is missing, updates what differs (pull) and repairs what partial pulls left ` &&
                   `behind. An installation is a repair of an empty system. The repositories are the check ` &&
-                  `boxes above (after Load); a real run executes the SAFE steps.`.
+                  `boxes above (after Load); a real run executes the SAFE steps. Package ZAIK of earlier kit ` &&
+                  `versions (former BAdI contract) is deleted when nothing outside it uses it (UNINST_AIK, CRITICAL).`.
         lv_critical = `The mode itself no. CRITICAL steps (column RISK) run only with P_FORCE or a click on the row.`.
         lv_reversible = `Per step - column EXPLAIN of the result list.`.
         lv_transport = `Every change is recorded in the request (field "Record changes in request").`.
       WHEN 'P_UNINST'.
         lv_what = `Removes the selected repositories in reverse order: launchpad content first, then all ` &&
                   `objects including table data (abapGit purge), the empty packages and the abapGit ` &&
-                  `registration. The deployment descriptors are read before anything is deleted. The empty root ` &&
-                  `package stays.`.
+                  `registration. The launchpad and SU24 content of the installation descriptor is deleted first. ` &&
+                  `The empty root package stays.`.
         lv_critical = `Yes: every uninstall step is CRITICAL and runs only with P_FORCE or a click on the row.`.
         lv_reversible = `Only by a new installation (table data is lost).`.
         lv_transport = `The deletions are recorded in the request - a transport deletes them in the follow-on ` &&
                        `systems as well. The abapGit registration is local.`.
-      WHEN 'P_DEPL'.
-        lv_what = `Deploys the content of one Fiori app that abapGit cannot deliver: the kit calls the deployment ` &&
-                  `descriptor of the service binding (BAdI ZAIK_FIORI_APP_DEPLOYMENT, filter SERVICE_BINDING) and ` &&
-                  `creates what is missing - technical catalog, launchpad app (target mapping and tile) and SU24 ` &&
-                  `values of the service group. Existing content is never overwritten. No Git access; the ` &&
-                  `installation descriptor of the entry repository only gives defaults and catalog titles.`.
-        lv_reversible = `Delete the app in the Launchpad Content Manager and the SU24 values in SU24.`.
-        lv_transport = `Every change is recorded in the request (field "Record changes in request").`.
-      WHEN 'P_SRVB'.
-        lv_what = `Service binding whose app is deployed. It needs an implementation of BAdI ` &&
-                  `ZAIK_FIORI_APP_DEPLOYMENT with filter SERVICE_BINDING = this name (deployment descriptor, in the ` &&
-                  `package of the binding). SU24 values need the activated binding (service group registered).`.
       WHEN 'P_URL'.
         lv_what = `Entry repository on GitHub. The kit reads installer/installation-descriptor.json on branch main via HTTPS ` &&
                   `(raw.githubusercontent.com, SSL setup as for abapGit; otherwise through abapGit). The descriptor ` &&
-                  `names root package, package structure with language versions, repositories and ` &&
-                  `launchpad catalogs - the kit contains no project-specific values. Reading changes nothing.`.
+                  `names root package, package structure with language versions, repositories, ` &&
+                  `launchpad catalogs, apps and job catalogs - the kit contains no project-specific values. ` &&
+                  `Reading changes nothing. A single app without Git: report ZAIK_APP_DEPLOYER.`.
       WHEN 'P_ALL'.
         lv_what = `Root package of the installation (default from the installation descriptor). The packages of ` &&
                   `the descriptor are created below it, all checks look at this tree only. Create it beforehand ` &&
@@ -1450,19 +1383,11 @@ CLASS lcl_kit IMPLEMENTATION.
                   `groups, SU22 values, technical catalogs, launchpad apps): the kit moves such objects there ` &&
                   `(FIORI_AUTH) and creates the launchpad content there. Default from the installation ` &&
                   `descriptor (key fioriAuthContent; the earlier key manualContent is still read). ` &&
-                  `Deploy one app: the Standard ABAP package receives the catalog and the launchpad app.`.
+                  `The Standard ABAP package receives the catalogs and the launchpad apps.`.
         lv_reversible = `Moved objects: move them back.`.
         lv_transport = `Moves and new content are recorded in the request.`.
       WHEN 'S_ROOT'.
         lv_what = `Packages (with subpackages) whose objects are checked; empty = the root package.`.
-      WHEN 'P_AIKPAR'.
-        lv_what = `Parent package of package ZAIK, which holds the contract of the deployment descriptors ` &&
-                  `(repository abap-installation-kit). The kit creates ZAIK as ABAP for Cloud Development with ` &&
-                  `software component and transport layer of the ABAP Cloud template and pulls the contract before ` &&
-                  `the first project repository. Empty = ZAIK without parent. ZAIK is shared by all projects and ` &&
-                  `stays on uninstall.`.
-        lv_reversible = `Delete the repository and package ZAIK when no project uses it any more.`.
-        lv_transport = `Package and objects are recorded in the request.`.
       WHEN 'S_PREF'.
         lv_what = `Names of the project's objects, to find them outside the package tree (objects without ` &&
                   `package, sources without TADIR entry, locks in other requests). Empty (usual): the names of ` &&
@@ -1543,18 +1468,15 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_dialog) = xsdbool( sy-batch = abap_false AND p_nodisp = abap_false ).
 
     " installation descriptor: read again for every run (the screen may show an older state)
-    " deploy mode: the descriptor only gives defaults and catalog titles - it runs without
     IF lcl_descriptor=>load( i_url = p_url i_json = p_desc ) = abap_false.
-      IF p_depl = abap_false.    " deploy mode: hint in DETECT_DEPLOY
-        add( i_prio = 0 i_kind = c_install i_category = 'NO_DESCRIPTOR' i_object = 'DEVC' i_name = CONV #( p_all )
-             i_info = lcl_descriptor=>gv_error ).
-        add_summary( ).
-        save( ).
-        IF p_nodisp = abap_false.
-          display( ).
-        ENDIF.
-        RETURN.
+      add( i_prio = 0 i_kind = c_install i_category = 'NO_DESCRIPTOR' i_object = 'DEVC' i_name = CONV #( p_all )
+           i_info = lcl_descriptor=>gv_error ).
+      add_summary( ).
+      save( ).
+      IF p_nodisp = abap_false.
+        display( ).
       ENDIF.
+      RETURN.
     ELSE.
       " role and business catalog are proposed here only when no screen proposed them
       apply_defaults( xsdbool( gv_desc_url IS INITIAL ) ).
@@ -1566,10 +1488,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF p_force = abap_true.
       APPEND VALUE #( sign = 'I' option = 'CP' low = '*' ) TO mr_go.
     ENDIF.
-    IF p_depl = abap_true.
-      " one app: no repositories, no Basis steps
-      p_basis = abap_false.
-    ELSEIF lv_dialog = abap_true.
+    IF lv_dialog = abap_true.
       IF start_dialog( ) = abap_false.
         RETURN.
       ENDIF.
@@ -1581,7 +1500,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " steps repeat in rounds while there is progress; a new installation of four repositories needs
     " 8 rounds before the object checks run - the round limit is only a safety net
     DATA(lv_rounds) = COND i( WHEN p_test = abap_true THEN 1 ELSE 16 ).
-    DATA(lv_derive_names) = xsdbool( s_pref[] IS INITIAL AND p_depl = abap_false ).
+    DATA(lv_derive_names) = xsdbool( s_pref[] IS INITIAL ).
     DATA(lv_round) = 0.
 
     resolve_packages( ).
@@ -1604,8 +1523,6 @@ CLASS lcl_kit IMPLEMENTATION.
 
       IF p_uninst = abap_true.
         detect_uninstall( ).
-      ELSEIF p_depl = abap_true.
-        detect_deploy( ).
       ELSE.
         detect( ).
       ENDIF.
@@ -1868,9 +1785,9 @@ CLASS lcl_kit IMPLEMENTATION.
   METHOD add_plan.
     " "found everything, this is what it is": repositories, catalogs, apps and job catalogs of the
     " installation with their state at the end of the run - green check = as the mode wants it
-    " (install: there, uninstall: gone). Built at the end: a new installation has the deployment
-    " descriptors only after the pull; an uninstall read them before it deleted anything
-    CHECK p_depl = abap_false AND lcl_descriptor=>gs-repositories IS NOT INITIAL.
+    " (install: there, uninstall: gone). Built at the end: a new installation has the service
+    " bindings and job catalogs only after the pull; an uninstall read them before it deleted anything
+    CHECK lcl_descriptor=>gs-repositories IS NOT INITIAL.
     read_descriptors( ).
     DATA(lv_want) = xsdbool( p_uninst = abap_false ).
     DATA lt_plan TYPE tt_issue.
@@ -1938,11 +1855,17 @@ CLASS lcl_kit IMPLEMENTATION.
       CLEAR lv_su24.
     ENDLOOP.
     IF mt_descriptors IS INITIAL.
+      DATA(lv_listed) = lines( lcl_descriptor=>gs-apps ) + lines( lcl_descriptor=>gs-job_catalogs ).
       APPEND VALUE #( prio = -1 kind = 'Plan' category = 'PLAN_APP' object = 'DEVC' obj_name = p_all status = c_hint
-                      info = COND #( WHEN p_uninst = abap_true
-                                       THEN `Apps and job catalogs: none found (no deployment descriptors installed)`
-                                     ELSE `Apps and job catalogs: none known yet - their deployment descriptors come ` &&
-                                          `with the repositories (shown after the pull)` ) ) TO lt_plan.
+                      info = COND #( WHEN lv_listed = 0
+                                       THEN `Apps and job catalogs: none in the installation descriptor ` &&
+                                            `(keys apps, jobCatalogs) - no launchpad or SU24 content`
+                                     WHEN p_uninst = abap_true
+                                       THEN |Apps and job catalogs: { lv_listed } in the installation descriptor, | &&
+                                            |none of their service bindings or job catalogs found below { p_all }|
+                                     ELSE |Apps and job catalogs: { lv_listed } in the installation descriptor - | &&
+                                          |their service bindings and job catalogs come with the repositories | &&
+                                          |(shown after the pull)| ) ) TO lt_plan.
     ENDIF.
     LOOP AT lt_plan ASSIGNING FIELD-SYMBOL(<ls_plan>).
       <ls_plan>-explain = explain( <ls_plan>-category ).
@@ -1993,6 +1916,9 @@ CLASS lcl_kit IMPLEMENTATION.
       add( i_prio = 3 i_kind = c_struct i_category = 'POSTPONED' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = `Object checks postponed: repair prio 0-2 first (packages, installation), then run again` ).
     ENDIF.
+
+    " clean-up of earlier kit versions: package ZAIK (former BAdI contract), outside the project tree
+    find_aik_package( ).
 
     SORT mt_issues BY prio kind category object obj_name.
     DELETE ADJACENT DUPLICATES FROM mt_issues COMPARING prio kind category object obj_name.
@@ -2243,15 +2169,14 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `it is selected and installed. Changes nothing.`
       WHEN 'PLAN_CATALOG'   THEN `Plan (read only): a technical launchpad catalog of the installation descriptor and ` &&
                                  `whether it exists. Changes nothing.`
-      WHEN 'PLAN_APP'       THEN `Plan (read only): an app from its deployment descriptor (service binding) - UI5 app, ` &&
-                                 `BSP, semantic object and action, catalog, SU24 objects - and whether launchpad app and ` &&
+      WHEN 'PLAN_APP'       THEN `Plan (read only): an app of the installation descriptor (key apps, per service ` &&
+                                 `binding) - UI5 app, BSP, semantic object and action, catalog, SU24 objects - and whether launchpad app and ` &&
                                  `SU24 values exist. Changes nothing; the steps are LP_APP and SU24_MISSING (install) or ` &&
                                  `UNINST_LP (uninstall).`
-      WHEN 'PLAN_JOB'       THEN `Plan (read only): a job catalog from its deployment descriptor - SU24 objects and ` &&
-                                 `whether the SU24 values exist. Changes nothing.`
+      WHEN 'PLAN_JOB'       THEN `Plan (read only): a job catalog of the installation descriptor (key jobCatalogs) - ` &&
+                                 `SU24 objects and whether the SU24 values exist. Changes nothing.`
       WHEN 'NO_DESCRIPTOR'  THEN `Hint only: the installation descriptor (installer/installation-descriptor.json of the entry ` &&
-                                 `repository, branch main) could not be read or is invalid - nothing was checked ` &&
-                                 `(deploy one app: only a missing catalog cannot be created). ` &&
+                                 `repository, branch main) could not be read or is invalid - nothing was checked. ` &&
                                  `Check the repository URL, the SSL setup (STRUST, as for abapGit) or pass P_DESC.`
       WHEN 'ROOT_LANG'      THEN `Hint only: the root package must be ABAP for Cloud Development, otherwise new ` &&
                                  `subpackages inherit Standard ABAP. The package API cannot change the language version ` &&
@@ -2358,7 +2283,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `ID are derived from catalog, semantic object and action (MD5), so a new installation ` &&
                                  `gets the same IDs and business catalogs keep working. Clear the ` &&
                                  `launchpad caches afterwards (/UI2/INVALIDATE_GLOBAL_CACHES). Reversible: delete the UIAD.`
-      WHEN 'SU24_MISSING'   THEN `Via the app deployer (ZAIK_APP_DEPLOYER): writes the SU24 default values of the application (from its deployment descriptor) with ` &&
+      WHEN 'SU24_MISSING'   THEN `Via the app deployer (ZAIK_APP_DEPLOYER): writes the SU24 default values of the application (from the installation descriptor) with ` &&
                                  `SAP's SU24 API CL_SU2X_API incl. its consistency check, recorded in P_TRKORR. Only when ` &&
                                  `no SU24 values exist yet. Long-term: PFCG proposes these values for every role that ` &&
                                  `contains the application. Reversible: SU24, delete the values.`
@@ -2382,30 +2307,33 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `apps with the same IDs (derived from catalog, semantic object and action), so the ` &&
                                  `references work again without changes. Apps created by an older kit had random IDs: ` &&
                                  `their references stay broken (see LP_BROKEN_REF).`
-      WHEN 'CONTENT'        THEN `Hint only: which service bindings and job catalogs have deployment data - in the ` &&
-                                 `installation descriptor (keys apps and jobCatalogs, read first) or as deployment descriptor (BAdI ` &&
-                                 `ZAIK_FIORI_APP_DEPLOYMENT for service bindings, ZAIK_APP_JOB_DEPLOYMENT for job ` &&
-                                 `catalogs; one implementation per object, filter = object name) - ` &&
-                                 `read the implementing classes in ADT to see what is created. Catalog titles come ` &&
-                                 `from the installation descriptor.`
-      WHEN 'CONTENT_ERROR'  THEN `Hint only: a deployment descriptor could not be called, e.g. two BAdI implementations for ` &&
-                                 `the same object (exactly one is allowed) or an app in a missing catalog that the ` &&
-                                 `installation descriptor does not name. Its content is not created.`
-      WHEN 'BADI_MISSING'   THEN `Hint only: a BAdI of the deployment descriptors (ZAIK_FIORI_APP_DEPLOYMENT, ` &&
-                                 `ZAIK_APP_JOB_DEPLOYMENT) does not exist in this system yet or its interface has no ` &&
-                                 `method GET_DESCRIPTOR - launchpad and SU24 content is not checked. It comes with ` &&
-                                 `package ZAIK (repository abap-installation-kit), which the install mode pulls first.`
-      WHEN 'DEPL_SRVB'      THEN `Hint only (deploy one app): the service binding does not exist, has no deployment ` &&
-                                 `descriptor (implementation of BAdI ZAIK_FIORI_APP_DEPLOYMENT with filter ` &&
-                                 `SERVICE_BINDING = its name) or the package for launchpad content is empty - nothing ` &&
-                                 `to deploy.`
-      WHEN 'UNINST_LP'      THEN `CRITICAL (uninstall): deletes the launchpad apps that the deployment descriptors of the ` &&
-                                 `repository define and the catalogs only they use (SAP launchpad API, recorded in ` &&
+      WHEN 'CONTENT'        THEN `Hint only: which service bindings and job catalogs below the root package have ` &&
+                                 `deployment data in the installation descriptor (keys apps and jobCatalogs: launchpad ` &&
+                                 `app, SU24 values) - read the descriptor to see what is created. Catalog titles come ` &&
+                                 `from the installation descriptor (launchpad.catalogs).`
+      WHEN 'CONTENT_ERROR'  THEN `Hint only: content of the installation descriptor cannot be created, e.g. an app in a ` &&
+                                 `missing catalog that the descriptor does not name (launchpad.catalogs), or the app ` &&
+                                 `deployer reports invalid content. Its content is not created - correct the descriptor.`
+      WHEN 'UNINST_AIK'     THEN `CRITICAL: deletes package ZAIK of earlier kit versions - the contract of the former ` &&
+                                 `BAdI deployment descriptors (enhancement spot ZAIK_DEPLOYMENT_DESCRIPTORS, interfaces ` &&
+                                 `ZIF_AIK_*), no longer needed: the deployment data comes from the installation ` &&
+                                 `descriptor. Only offered when nothing outside ZAIK uses it (BAdI implementations of ` &&
+                                 `the spot, references to ZIF_AIK_*); otherwise a hint that names the users - remove ` &&
+                                 `those first. Same steps as an uninstall of a repository: abapGit purge of the ` &&
+                                 `objects (or the abapGit delete passes if ZAIK is not registered), deletion of the ` &&
+                                 `empty package (TADIR entries with deletion flag of the open request removed ` &&
+                                 `directly) and of the abapGit registration (local). The deletions are recorded in ` &&
+                                 `P_TRKORR - a transport deletes ZAIK in the follow-on systems too. Long-term: the ` &&
+                                 `projects no longer depend on any object of the kit. Not reversible ` &&
+                                 `except by a new installation from the Git history of abap-installation-kit.`
+      WHEN 'UNINST_LP'      THEN `CRITICAL (uninstall): deletes the launchpad apps that the installation descriptor ` &&
+                                 `defines for the repository and the catalogs only they use (SAP launchpad API, recorded in ` &&
                                  `P_TRKORR) and - with P_BASIS ` &&
                                  `- the role P_ROLE if the kit created it (comment line), incl. user assignments and ` &&
                                  `profile (PFCG), and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
                                  `in P_TRKORR; otherwise they keep its authorization objects alive). Runs before the purge ` &&
-                                 `because the deployment descriptors go with it. Apps, SU24 values and catalogs are deleted ` &&
+                                 `because the service bindings and job catalogs that tie the content to the ` &&
+                                 `repository go with it. Apps, SU24 values and catalogs are deleted ` &&
                                  `by the app deployer (ZAIK_APP_DEPLOYER). Reversible: new installation.`
       WHEN 'VERIFY_UNIT'    THEN `Check after a real installation (P_VERIFY): ABAP Unit tests of the repository with ` &&
                                  `risk level harmless (SAP API CL_AUCV_TASK). A failed test is an error. Changes nothing; ` &&
@@ -2465,10 +2393,26 @@ CLASS lcl_kit IMPLEMENTATION.
       LOOP AT select_tadir( ls_primary-object ) INTO DATA(ls_tadir).
         IF object_exists( i_object = ls_primary-object i_name = ls_tadir-obj_name
                           i_table  = ls_primary-table  i_field = ls_primary-field ) = abap_false.
-          add( i_kind = c_git i_category = 'ORPHAN_TADIR' i_object = ls_primary-object
-               i_name = ls_tadir-obj_name i_devclass = ls_tadir-devclass
-               i_info = |No object in { ls_primary-table }: the TADIR entry is left over and blocks new imports with this name|
-               i_action = 'Delete TADIR entry' ).
+          " locked in an open request (e.g. the deletion of the object is recorded there): the entry
+          " cannot be deleted before the release - a hint, the first run after the release removes it
+          SELECT SINGLE h~trkorr, h~strkorr FROM e071 AS e INNER JOIN e070 AS h ON h~trkorr = e~trkorr
+            WHERE e~pgmid = 'R3TR' AND e~object = @ls_primary-object AND e~obj_name = @ls_tadir-obj_name
+              AND h~trstatus IN ( 'D', 'L' )
+            INTO @DATA(ls_lock).
+          IF sy-subrc = 0.
+            add( i_kind = c_git i_category = 'ORPHAN_TADIR' i_object = ls_primary-object
+                 i_name = ls_tadir-obj_name i_devclass = ls_tadir-devclass
+                 i_info = |No object in { ls_primary-table }, TADIR entry locked in open request | &&
+                          |{ COND #( WHEN ls_lock-strkorr IS NOT INITIAL THEN ls_lock-strkorr ELSE ls_lock-trkorr ) } | &&
+                          |(records the deletion): removed by the first run after the release| ).
+          ELSE.
+            add( i_kind = c_git i_category = 'ORPHAN_TADIR' i_object = ls_primary-object
+                 i_name = ls_tadir-obj_name i_devclass = ls_tadir-devclass
+                 i_info = |No object in { ls_primary-table }: the TADIR entry is left over and blocks new imports | &&
+                          |with this name|
+                 i_action = 'Delete TADIR entry' ).
+          ENDIF.
+          CLEAR ls_lock.
         ENDIF.
       ENDLOOP.
     ENDLOOP.
@@ -2639,7 +2583,7 @@ CLASS lcl_kit IMPLEMENTATION.
         WHERE pgmid = 'R3TR' AND object = @ls_app-object AND obj_name = @ls_app-obj_name
         INTO @DATA(ls_hash).
       CHECK sy-subrc = 0.
-      " defined in a deployment descriptor: SU24_MISSING repairs it
+      " defined in the installation descriptor: SU24_MISSING repairs it
       CHECK NOT line_exists( ls_content-su24[ object = CONV string( ls_app-object )
                                               name   = CONV string( ls_app-obj_name ) ] ).
       SELECT SINGLE @abap_true FROM usobx_c
@@ -2774,170 +2718,42 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD deployments.
-    " the kinds of deployment descriptors this kit knows - fixed contract of enhancement spot
-    " ZAIK_DEPLOYMENT_DESCRIPTORS (BAdI, filter, method GET_DESCRIPTOR with RETURNING RESULT); the
-    " fields of the result are read per kind in READ_DESCRIPTORS. A new kind needs a new kit version
-    rt = VALUE #( ( kind = `fioriApp`       object = 'SRVB' badi = 'ZAIK_FIORI_APP_DEPLOYMENT' filter = `SERVICE_BINDING` )
-                  ( kind = `applicationJob` object = 'SAJC' badi = 'ZAIK_APP_JOB_DEPLOYMENT'   filter = `JOB_CATALOG` ) ).
-  ENDMETHOD.
-
-
   METHOD read_descriptors.
-    " deployment descriptors of the whole installation, read once per run - an uninstall reads them
-    " all before anything is deleted. Per kind the kit knows (DEPLOYMENTS: fioriApp = service
-    " bindings, applicationJob = job catalogs): every object of that type below the root package
-    " (deploy mode: only the service binding P_SRVB), GET BADI with filter = object name,
-    " dynamically (the kit has no dependency on the BAdI). Result type by RTTI from the method
-    " GET_DESCRIPTOR of the BAdI interface; its fields are read per kind
-    FIELD-SYMBOLS <ls_part> TYPE any.
-    DATA lo_badi   TYPE REF TO cl_badi_base.
-    DATA lr_result TYPE REF TO data.
-    DATA lo_descr  TYPE REF TO cl_abap_typedescr.
-    DATA lo_intf   TYPE REF TO cl_abap_intfdescr.
-    DATA lo_type   TYPE REF TO cl_abap_datadescr.
+    " deployment data of the whole installation, read once per run - an uninstall reads it before
+    " anything is deleted: every service binding (key apps) and application job catalog (key
+    " jobCatalogs) of the installation descriptor that exists below the root package
     DATA lr_tree   TYPE RANGE OF devclass.
     DATA ls_result TYPE ty_c_descriptor.
 
-    DATA lr_names  TYPE RANGE OF sobj_name.
-
     CHECK mv_desc_read = abap_false.
     mv_desc_read = abap_true.
-    IF p_depl = abap_true.
-      CHECK p_srvb IS NOT INITIAL.
-      lr_names = VALUE #( ( sign = 'I' option = 'EQ' low = to_upper( condense( p_srvb ) ) ) ).
-    ELSE.
-      lr_tree = VALUE #( FOR lv_pack IN root_tree( ) WHERE ( table_line IS NOT INITIAL )
-                         ( sign = 'I' option = 'EQ' low = lv_pack ) ).
-      CHECK lr_tree IS NOT INITIAL.
-    ENDIF.
+    lr_tree = VALUE #( FOR lv_pack IN root_tree( ) WHERE ( table_line IS NOT INITIAL )
+                       ( sign = 'I' option = 'EQ' low = lv_pack ) ).
+    CHECK lr_tree IS NOT INITIAL.
 
-    LOOP AT deployments( ) INTO DATA(ls_deployment).
-      DATA(lv_kind) = to_lower( ls_deployment-kind ).
-      CHECK p_depl = abap_false OR lv_kind = `fioriapp`.
-      DATA(lv_badi) = ls_deployment-badi.
-      SELECT object, obj_name, devclass FROM tadir
-        WHERE pgmid = 'R3TR' AND object = @ls_deployment-object AND devclass IN @lr_tree
-          AND obj_name IN @lr_names AND delflag = @space
-        ORDER BY obj_name
-        INTO TABLE @DATA(lt_objects).
-      CHECK lt_objects IS NOT INITIAL.
-
-      " first the installation descriptor (keys apps / jobCatalogs): an object listed there needs no BAdI;
-      " the BAdI is read only for the others (projects that still have deployment descriptor classes)
-      LOOP AT lt_objects INTO DATA(ls_json_object).
-        DATA(lv_json_found) = abap_false.
-        CLEAR ls_result.
-        IF lv_kind = `fioriapp`.
-          READ TABLE lcl_descriptor=>gs-apps INTO DATA(ls_json_app)
-               WITH KEY service_binding = CONV string( ls_json_object-obj_name ).
-          IF sy-subrc = 0.
-            lv_json_found = abap_true.
-            MOVE-CORRESPONDING ls_json_app-launchpad_app TO ls_result-launchpad_app EXPANDING NESTED TABLES.
-            MOVE-CORRESPONDING ls_json_app-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
-          ENDIF.
-        ELSE.
-          READ TABLE lcl_descriptor=>gs-job_catalogs INTO DATA(ls_json_job)
-               WITH KEY job_catalog = CONV string( ls_json_object-obj_name ).
-          IF sy-subrc = 0.
-            lv_json_found = abap_true.
-            MOVE-CORRESPONDING ls_json_job-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
-          ENDIF.
-        ENDIF.
-        CHECK lv_json_found = abap_true.
-        APPEND VALUE #( object     = ls_json_object-object
-                        obj_name   = ls_json_object-obj_name
-                        devclass   = ls_json_object-devclass
-                        descriptor = ls_result
-                        source     = `JSON` ) TO mt_descriptors.
-        DELETE lt_objects.
-      ENDLOOP.
-      CHECK lt_objects IS NOT INITIAL.
-
-      " the BAdI and its interface (enhancement framework table): without them no GET BADI - no dump
-      CLEAR: lo_descr, lo_type.
-      SELECT SINGLE interface_name FROM badi_main WHERE badi_name = @lv_badi INTO @DATA(lv_intf).
-      IF sy-subrc <> 0 OR lv_intf IS INITIAL.
-        APPEND VALUE #( object = 'ENHS' obj_name = CONV #( lv_badi )
-                        text   = |BAdI { lv_badi } (deployment descriptor { ls_deployment-kind }) does not | &&
-                                 |exist: content of { lines( lt_objects ) } object(s) not checked| ) TO mt_badi_missing.
-        CONTINUE.
+    " service bindings first, then job catalogs
+    SELECT object, obj_name, devclass FROM tadir
+      WHERE pgmid = 'R3TR' AND object IN ( 'SRVB', 'SAJC' ) AND devclass IN @lr_tree AND delflag = @space
+      ORDER BY object DESCENDING, obj_name
+      INTO TABLE @DATA(lt_objects).
+    LOOP AT lt_objects INTO DATA(ls_object).
+      CLEAR ls_result.
+      IF ls_object-object = 'SRVB'.
+        READ TABLE lcl_descriptor=>gs-apps INTO DATA(ls_app)
+             WITH KEY service_binding = CONV string( ls_object-obj_name ).
+        CHECK sy-subrc = 0.
+        MOVE-CORRESPONDING ls_app-launchpad_app TO ls_result-launchpad_app EXPANDING NESTED TABLES.
+        MOVE-CORRESPONDING ls_app-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
+      ELSE.
+        READ TABLE lcl_descriptor=>gs-job_catalogs INTO DATA(ls_job)
+             WITH KEY job_catalog = CONV string( ls_object-obj_name ).
+        CHECK sy-subrc = 0.
+        MOVE-CORRESPONDING ls_job-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
       ENDIF.
-      cl_abap_typedescr=>describe_by_name( EXPORTING  p_name      = lv_intf
-                                           RECEIVING  p_descr_ref = lo_descr
-                                           EXCEPTIONS OTHERS      = 1 ).
-      IF sy-subrc = 0 AND lo_descr IS INSTANCE OF cl_abap_intfdescr.
-        lo_intf ?= lo_descr.
-        lo_intf->get_method_parameter_type(
-          EXPORTING  p_method_name    = 'GET_DESCRIPTOR'
-                     p_parameter_name = 'RESULT'
-          RECEIVING  p_descr_ref      = lo_type
-          EXCEPTIONS OTHERS           = 1 ).
-      ENDIF.
-      IF lo_type IS NOT BOUND.
-        APPEND VALUE #( object = 'ENHS' obj_name = CONV #( lv_badi )
-                        text   = |BAdI { lv_badi }: interface { lv_intf } has no method GET_DESCRIPTOR with | &&
-                                 |RETURNING RESULT| ) TO mt_badi_missing.
-        CONTINUE.
-      ENDIF.
-
-      LOOP AT lt_objects INTO DATA(ls_object).
-        DATA(lv_filter) = CONV string( ls_object-obj_name ).
-        DATA(lt_filter) = VALUE badi_filter_bindings( ( name = CONV #( ls_deployment-filter ) value = REF #( lv_filter ) ) ).
-        CREATE DATA lr_result TYPE HANDLE lo_type.
-        ASSIGN lr_result->* TO FIELD-SYMBOL(<ls_result>).
-        DATA(lt_parameters) = VALUE abap_parmbind_tab( ( name  = 'RESULT'
-                                                         kind  = cl_abap_objectdescr=>receiving
-                                                         value = lr_result ) ).
-        TRY.
-            CLEAR lo_badi.
-            GET BADI lo_badi TYPE (lv_badi) FILTER-TABLE lt_filter.
-            CALL BADI lo_badi->('GET_DESCRIPTOR') PARAMETER-TABLE lt_parameters.
-            " fields per kind, explicitly: fioriApp LAUNCHPAD_APP and SU24, applicationJob SU24
-            CLEAR ls_result.
-            IF lv_kind = `fioriapp`.
-              ASSIGN COMPONENT 'LAUNCHPAD_APP' OF STRUCTURE <ls_result> TO <ls_part>.
-              IF sy-subrc = 0.
-                MOVE-CORRESPONDING <ls_part> TO ls_result-launchpad_app EXPANDING NESTED TABLES.
-              ENDIF.
-            ENDIF.
-            ASSIGN COMPONENT 'SU24' OF STRUCTURE <ls_result> TO <ls_part>.
-            IF sy-subrc = 0.
-              MOVE-CORRESPONDING <ls_part> TO ls_result-su24 EXPANDING NESTED TABLES.
-            ENDIF.
-            APPEND VALUE #( object     = ls_object-object
-                            obj_name   = ls_object-obj_name
-                            devclass   = ls_object-devclass
-                            descriptor = ls_result
-                            source     = `BADI` ) TO mt_descriptors.
-          CATCH cx_badi_not_implemented.
-            " no deployment descriptor for this object: normal (e.g. a binding without app)
-            CONTINUE.
-          CATCH cx_badi_multiply_implemented.
-            APPEND VALUE #( object = ls_object-object obj_name = ls_object-obj_name
-                            text   = |{ ls_object-object } { ls_object-obj_name }: several implementations of BAdI | &&
-                                     |{ lv_badi } with this filter - exactly one is allowed, none is used| )
-                   TO mt_content_errors.
-          CATCH cx_root INTO DATA(lx_call).
-            APPEND VALUE #( object = ls_object-object obj_name = ls_object-obj_name
-                            text   = |{ ls_object-object } { ls_object-obj_name }: deployment descriptor not callable | &&
-                                     |({ exception_text( lx_call ) })| ) TO mt_content_errors.
-        ENDTRY.
-      ENDLOOP.
-    ENDLOOP.
-  ENDMETHOD.
-
-
-  METHOD add_content_findings.
-    " errors of the deployment descriptors: once per run
-    LOOP AT mt_badi_missing INTO DATA(ls_missing).
-      CHECK NOT line_exists( mt_issues[ category = 'BADI_MISSING' obj_name = ls_missing-obj_name ] ).
-      add( i_kind = i_kind i_category = 'BADI_MISSING' i_object = ls_missing-object i_name = ls_missing-obj_name
-           i_info = ls_missing-text ).
-    ENDLOOP.
-    LOOP AT mt_content_errors INTO DATA(ls_error).
-      add( i_kind = i_kind i_category = 'CONTENT_ERROR' i_object = ls_error-object i_name = ls_error-obj_name
-           i_info = ls_error-text ).
+      APPEND VALUE #( object     = ls_object-object
+                      obj_name   = ls_object-obj_name
+                      devclass   = ls_object-devclass
+                      descriptor = ls_result ) TO mt_descriptors.
     ENDLOOP.
   ENDMETHOD.
 
@@ -2959,9 +2775,9 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD content_of.
     " content in the package tree I_ROOT (whole installation or one repository): apps and SU24
-    " values of the deployment descriptors there; technical catalogs of the installation descriptor that these
-    " apps use - for a part of the installation only catalogs no app outside the part uses (an
-    " uninstall of the demos must not delete the catalog of the core)
+    " values of the installation descriptor for the objects there; technical catalogs of the
+    " installation descriptor that these apps use - for a part of the installation only catalogs no
+    " app outside the part uses (an uninstall of the demos must not delete the catalog of the core)
     CLEAR: es_content, e_sources, e_error.
     DATA lr_tree TYPE RANGE OF devclass.
     read_descriptors( ).
@@ -3058,7 +2874,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD su24_leftovers.
-    " SU24 values that the deployment descriptors of the tree defined (written by SU24_MISSING); on
+    " SU24 values that the installation descriptor defines for the tree (written by SU24_MISSING); on
     " uninstall they go with the launchpad content - otherwise they keep the authorization objects alive
     content_of( EXPORTING i_root = i_package IMPORTING es_content = DATA(ls_content) ).
     LOOP AT ls_content-su24 INTO DATA(ls_su24).
@@ -3134,7 +2950,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD delete_lp.
-    " before the purge of the repository (its deployment descriptor goes with it): apps, the kit's role,
+    " before the purge of the repository (its service bindings and job catalogs go with it): apps, the kit's role,
     " catalogs - SAP's launchpad and PFCG APIs, recorded in P_TRKORR / P_RLTRK
     DATA(lv_package) = CONV devclass( i_name ).
     DATA(lv_before) = lp_leftovers( lv_package ).
@@ -3183,22 +2999,19 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD find_content.
-    " what the deployment descriptors define but the system lacks; created with SAP's APIs (SAFE)
+    " what the installation descriptor defines (apps, jobCatalogs) but the system lacks; created with
+    " SAP's APIs (SAFE)
     DATA(ls_content) = content( ).
-    add_content_findings( c_install ).
     IF mv_content_error IS NOT INITIAL.
       add( i_kind = c_install i_category = 'CONTENT_ERROR' i_object = 'DEVC' i_name = CONV #( content_root( ) )
            i_info = mv_content_error ).
     ENDIF.
     IF mv_content_sources IS NOT INITIAL.
-      DATA(lv_from_json) = REDUCE i( INIT n = 0 FOR ls_d IN mt_descriptors WHERE ( source = `JSON` ) NEXT n = n + 1 ).
-      DATA(lv_from_badi) = lines( mt_descriptors ) - lv_from_json.
       add( i_kind = c_install i_category = 'CONTENT' i_object = 'DEVC' i_name = CONV #( content_root( ) )
            i_ok = xsdbool( mv_content_error IS INITIAL )
            i_info = |{ lines( ls_content-catalogs ) } catalog(s), { lines( ls_content-apps ) } app(s), | &&
-                    |{ lines( ls_content-su24 ) } SU24 definition(s) - { lv_from_json } object(s) from the | &&
-                    |installation descriptor (apps, jobCatalogs), { lv_from_badi } from BAdI deployment | &&
-                    |descriptors: { mv_content_sources }| ).
+                    |{ lines( ls_content-su24 ) } SU24 definition(s) - { lines( mt_descriptors ) } object(s) | &&
+                    |from the installation descriptor (apps, jobCatalogs): { mv_content_sources }| ).
     ENDIF.
     " the checks themselves are in the app deployer: a test run of it with the whole content
     CHECK ls_content-catalogs IS NOT INITIAL OR ls_content-apps IS NOT INITIAL OR ls_content-su24 IS NOT INITIAL.
@@ -3422,46 +3235,108 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD content_root.
-    " package tree of the content: the root package, in deploy mode the package of the service binding
-    IF p_depl = abap_false.
-      r = p_all.
-      RETURN.
-    ENDIF.
-    DATA(lv_srvb) = CONV sobj_name( to_upper( condense( p_srvb ) ) ).
-    SELECT SINGLE devclass FROM tadir
-      WHERE pgmid = 'R3TR' AND object = 'SRVB' AND obj_name = @lv_srvb AND delflag = @space
-      INTO @r.
+    " package tree of the content: the root package
+    r = p_all.
   ENDMETHOD.
 
 
-  METHOD detect_deploy.
-    " deploy mode: launchpad app and SU24 values of one service binding from its deployment
-    " descriptor - the same checks and repairs as the installation, limited to this binding
-    DATA(lv_srvb) = CONV sobj_name( to_upper( condense( p_srvb ) ) ).
-    IF lcl_descriptor=>gv_error IS NOT INITIAL.
-      add( i_kind = c_install i_category = 'NO_DESCRIPTOR' i_object = 'SRVB' i_name = lv_srvb
-           i_info = |Installation descriptor not read ({ lcl_descriptor=>gv_error }) - a missing catalog | &&
-                    |cannot be created, everything else works| ).
-    ENDIF.
-    IF content_root( ) IS INITIAL.
-      add( i_prio = 0 i_kind = c_install i_category = 'DEPL_SRVB' i_object = 'SRVB' i_name = lv_srvb
-           i_info = |Service binding { lv_srvb } does not exist| ).
+  METHOD find_aik_package.
+    " package ZAIK of earlier kit versions (contract of the former BAdI deployment descriptors): the
+    " deployment data comes from the installation descriptor now. ZAIK goes, but only when nothing
+    " outside it uses it any more (BAdI implementations, references to ZIF_AIK_*) - in doubt a hint
+    CHECK package_exists( c_aik_package ) = abap_true.
+    DATA(lv_name)  = CONV sobj_name( c_aik_package ).
+    DATA(lt_users) = aik_users( ).
+    IF lt_users IS NOT INITIAL.
+      DATA(lt_show) = VALUE string_table( FOR lv_user IN lt_users FROM 1 TO 10 ( lv_user ) ).
+      add( i_kind = c_install i_category = 'UNINST_AIK' i_object = 'DEVC' i_name = lv_name
+           i_devclass = c_aik_package i_warn = abap_true
+           i_info = |Package { c_aik_package } (former BAdI contract of the kit) is still used by | &&
+                    |{ lines( lt_users ) } object(s) ({ concat_lines_of( table = lt_show sep = `, ` ) }| &&
+                    |{ COND string( WHEN lines( lt_users ) > 10 THEN `, ...` ) }): remove those first, | &&
+                    |then the next run deletes { c_aik_package }| ).
       RETURN.
     ENDIF.
-    IF p_facnac IS INITIAL.
-      add( i_prio = 0 i_kind = c_install i_category = 'DEPL_SRVB' i_object = 'DEVC' i_name = lv_srvb
-           i_info = `Enter the package for launchpad content (Fiori and authorization content, Standard ABAP)` ).
+    IF abapgit_installed( ) = abap_false.
+      add( i_kind = c_install i_category = 'UNINST_AIK' i_object = 'DEVC' i_name = lv_name
+           i_devclass = c_aik_package i_warn = abap_true
+           i_info = |Package { c_aik_package } of earlier kit versions is no longer needed - deleting it needs | &&
+                    |the abapGit developer version| ).
       RETURN.
     ENDIF.
-    find_content( ).
-    read_descriptors( ).
-    IF mt_descriptors IS INITIAL AND mt_badi_missing IS INITIAL AND mt_content_errors IS INITIAL.
-      add( i_prio = 0 i_kind = c_install i_category = 'DEPL_SRVB' i_object = 'SRVB' i_name = lv_srvb
-           i_info = |No deployment descriptor: no implementation of BAdI ZAIK_FIORI_APP_DEPLOYMENT with | &&
-                    |filter SERVICE_BINDING = { lv_srvb }| ).
+    DATA(lv_registered) = repo_registered( c_aik_package ).
+    add( i_kind = c_install i_category = 'UNINST_AIK' i_object = 'DEVC' i_name = lv_name i_devclass = c_aik_package
+         i_info = |Package { c_aik_package } of earlier kit versions (contract of the former BAdI deployment | &&
+                  |descriptors, { lines( release_content( c_aik_package ) ) } object(s)| &&
+                  |{ COND string( WHEN lv_registered = abap_true THEN `, registered in abapGit` ) }) is no longer | &&
+                  |needed - nothing outside it uses it, the deployment data comes from the installation descriptor|
+         i_action = |Delete package { c_aik_package } (abapGit)| ).
+  ENDMETHOD.
+
+
+  METHOD aik_users.
+    " objects outside package ZAIK that still use it: enhancement implementations (ENHO) with BAdI
+    " implementations of its enhancement spot (BADIIMPL_ENH) and programs, classes and interfaces
+    " that refer to its interfaces ZIF_AIK_* (where-used index WBCROSSGT; the main program of a
+    " class or interface include is the name before the '=' padding). Unknown package = a user
+    SELECT DISTINCT enhname FROM badiimpl_enh WHERE spotname = @c_aik_spot INTO TABLE @DATA(lt_enho).
+    LOOP AT lt_enho INTO DATA(ls_enho).
+      DATA(lv_enho) = CONV sobj_name( ls_enho-enhname ).
+      SELECT SINGLE devclass FROM tadir
+        WHERE pgmid = 'R3TR' AND object = 'ENHO' AND obj_name = @lv_enho
+        INTO @DATA(lv_enho_package).
+      IF sy-subrc <> 0 OR lv_enho_package <> c_aik_package.
+        APPEND |ENHO { lv_enho }| TO rt.
+      ENDIF.
+      CLEAR lv_enho_package.
+    ENDLOOP.
+
+    SELECT DISTINCT include FROM wbcrossgt
+      WHERE otype = 'TY' AND name LIKE 'ZIF#_AIK#_%' ESCAPE '#'
+      INTO TABLE @DATA(lt_includes).
+    LOOP AT lt_includes INTO DATA(ls_include).
+      DATA(lv_include) = CONV string( ls_include-include ).
+      DATA(lv_main) = CONV sobj_name( segment( val = lv_include index = 1 sep = '=' ) ).
+      SELECT SINGLE devclass FROM tadir
+        WHERE pgmid = 'R3TR' AND object IN ( 'CLAS', 'INTF', 'PROG' ) AND obj_name = @lv_main
+        INTO @DATA(lv_main_package).
+      IF sy-subrc <> 0 OR lv_main_package <> c_aik_package.
+        APPEND |{ lv_main }| TO rt.
+      ENDIF.
+      CLEAR lv_main_package.
+    ENDLOOP.
+    SORT rt.
+    DELETE ADJACENT DUPLICATES FROM rt.
+  ENDMETHOD.
+
+
+  METHOD uninstall_aik.
+    " the same steps as an uninstall of a repository (UNINST_OBJ, UNINST_PKG, UNINST_REPO): abapGit
+    " purge of the objects (abapGit delete passes if ZAIK is not registered), the empty package, then
+    " a registration that is left - every deletion recorded in P_TRKORR
+    DATA(lv_name) = CONV sobj_name( c_aik_package ).
+    " read again right before the deletion: a user may have come since the detection
+    DATA(lt_users) = aik_users( ).
+    IF lt_users IS NOT INITIAL.
+      r = |ERROR: { c_aik_package } is used by { concat_lines_of( table = lt_users sep = `, ` ) } - nothing deleted|.
+      RETURN.
     ENDIF.
-    SORT mt_issues BY prio kind category object obj_name.
-    DELETE ADJACENT DUPLICATES FROM mt_issues COMPARING prio kind category object obj_name.
+    IF i_test = abap_true.
+      r = |{ purge_repo( i_name = lv_name i_test = abap_true ) }; then the empty package and the abapGit | &&
+          |registration|.
+      RETURN.
+    ENDIF.
+    r = purge_repo( i_name = lv_name i_test = abap_false ).
+    IF r CS 'ERROR' OR ( package_exists( c_aik_package ) = abap_true
+                         AND release_content( c_aik_package ) IS NOT INITIAL ).
+      RETURN.    " objects left: the next round goes on
+    ENDIF.
+    IF package_exists( c_aik_package ) = abap_true.
+      r = |{ r } / { delete_packages( i_name = lv_name i_test = abap_false ) }|.
+    ENDIF.
+    IF r NS 'ERROR' AND repo_registered( c_aik_package ) = abap_true.
+      r = |{ r } / { unregister_repo( i_name = lv_name i_test = abap_false ) }|.
+    ENDIF.
   ENDMETHOD.
 
 
@@ -4181,12 +4056,6 @@ CLASS lcl_kit IMPLEMENTATION.
                       parentcl = COND #( WHEN ls_package-parent = `ROOT` THEN p_all ELSE CONV devclass( ls_package-parent ) )
                       text_en  = condense( ls_package-description ) ) TO rt.
     ENDLOOP.
-    " install: package of the kit's contract, outside the project (parent P_AIKPAR, empty = none)
-    IF p_inst = abap_true.
-      APPEND VALUE #( devclass = c_aik_package
-                      parentcl = p_aikpar
-                      text_en  = 'ABAP Installation Kit: deployment descriptor contract' ) TO rt.
-    ENDIF.
   ENDMETHOD.
 
 
@@ -4417,7 +4286,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     " package API with the attributes by rule (language version, component, transport layer);
     " saving with P_TRKORR records R3TR DEVC in the request
-    " without parent (the kit's contract): recording and transport class like the root package
+    " without parent: recording and transport class like the root package
     DATA(lv_like) = COND devclass( WHEN ls_exp-parentcl IS INITIAL THEN p_all ELSE ls_exp-parentcl ).
     SELECT SINGLE korrflag, tpclass FROM tdevc
       WHERE devclass = @lv_like
@@ -4956,18 +4825,6 @@ CLASS lcl_kit IMPLEMENTATION.
     " installation order = order of the installation descriptor (ABAP-PRC: tools first - decoupled,
     " nothing depends on them -, core, demos and tests); selected in the repository popup or S_REPO
     DATA(lv_step) = 0.
-    " install: the kit's contract first (BAdIs of the deployment descriptors) - fixed, not part of
-    " the project; uninstall: not listed, the contract stays for other projects
-    IF p_inst = abap_true.
-      lv_step += 1.
-      APPEND VALUE #( step     = lv_step
-                      name     = c_aik_name
-                      url      = c_aik_url
-                      package  = c_aik_package
-                      optional = abap_false
-                      text     = `Required: contract of the deployment descriptors (shared by all projects)`
-                      selected = abap_true ) TO rt.
-    ENDIF.
     LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL.
       lv_step += 1.
       APPEND VALUE #( step     = lv_step
@@ -5462,10 +5319,6 @@ CLASS lcl_kit IMPLEMENTATION.
           lv_waits_for = |{ lv_waits_for }{ COND string( WHEN lv_waits_for IS NOT INITIAL THEN `, ` ) }{ lv_depends }|.
         ENDIF.
       ENDLOOP.
-      " every project repository needs the kit's contract (its deployment descriptors implement it)
-      IF ls_repo-package <> c_aik_package AND line_exists( lt_open[ table_line = c_aik_name ] ).
-        lv_waits_for = |{ lv_waits_for }{ COND string( WHEN lv_waits_for IS NOT INITIAL THEN `, ` ) }{ c_aik_name }|.
-      ENDIF.
       IF lv_waits_for IS NOT INITIAL.
         add( i_prio = 2 i_kind = c_install i_category = 'REPO_WAITING' i_object = 'DEVC' i_name = lv_name
              i_info = |{ ls_repo-name } waits for { lv_waits_for }: install that first, then run again| ).
@@ -6058,6 +5911,8 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = delete_packages( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'UNINST_REPO'.
         lv_result = unregister_repo( i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'UNINST_AIK'.
+        lv_result = uninstall_aik( i_test ).
       WHEN 'PKG_RECORD'.
         lv_result = create_record_package( i_name = cs_issue-obj_name i_repo = cs_issue-devclass i_test = i_test ).
       WHEN 'TADIR_STALE'.
@@ -6147,9 +6002,9 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
 
     find_foreign_locks( ).
-    " all deployment descriptors before anything is deleted (the purge removes their implementations)
+    " all deployment data before anything is deleted (the purge removes the service bindings and job
+    " catalogs that tie it to a repository)
     read_descriptors( ).
-    add_content_findings( c_uninst ).
 
     DATA(lt_catalog) = repo_catalog( ).
     SORT lt_catalog BY step DESCENDING.
@@ -6979,10 +6834,6 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_inst.
   lcl_kit=>show_help( 'P_INST' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_uninst.
   lcl_kit=>show_help( 'P_UNINST' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_depl.
-  lcl_kit=>show_help( 'P_DEPL' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_srvb.
-  lcl_kit=>show_help( 'P_SRVB' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_url.
   lcl_kit=>show_help( 'P_URL' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_all.
@@ -7009,8 +6860,6 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r7.
   lcl_kit=>show_help( 'P_REPOS' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r8.
   lcl_kit=>show_help( 'P_REPOS' ).
-AT SELECTION-SCREEN ON HELP-REQUEST FOR p_facnac.
-  lcl_kit=>show_help( 'P_FACNAC' ).
 
 START-OF-SELECTION.
   NEW lcl_kit( )->run( ).
