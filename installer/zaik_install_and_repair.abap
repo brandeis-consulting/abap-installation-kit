@@ -5858,20 +5858,18 @@ CLASS lcl_kit IMPLEMENTATION.
     SORT lt_messages.
     DELETE ADJACENT DUPLICATES FROM lt_messages.
     DATA(lv_left) = lines( release_content( CONV #( i_name ) ) ).
-    " API release states (APIS) go with their object: abapGit then reports "Object id ... does not
-    " exist" for each - harmless when nothing is left, one summary row instead of two per object
-    DATA(lv_apis) = 0.
-    LOOP AT lt_messages INTO DATA(lv_message).
-      IF lv_left = 0 AND lv_message CP '* APIS *'.
-        lv_apis += 1.
-        CONTINUE.
-      ENDIF.
+    " when nothing is left, every abapGit message is about an object that is gone anyway: API
+    " release states (APIS) go with their object ("Object id ... does not exist"), DDLX/SRVB fail in
+    " the first pass and go in the next - one summary row instead of two per object
+    IF lv_left = 0 AND lt_messages IS NOT INITIAL.
       add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
-           i_info = lv_message ).
-    ENDLOOP.
-    IF lv_apis > 0.
-      add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
-           i_info = |{ lv_apis } message(s) on API release states (APIS) of deleted objects ignored (harmless)| ).
+           i_info = |{ lines( lt_messages ) } abapGit message(s) on objects deleted in a later pass | &&
+                    |or with their parent object ignored (harmless: nothing left)| ).
+    ELSE.
+      LOOP AT lt_messages INTO DATA(lv_message).
+        add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
+             i_info = lv_message ).
+      ENDLOOP.
     ENDIF.
     " decisive is what is left, not abapGit's message about an object that is gone anyway
     r = COND #( WHEN lv_left > 0 THEN |ERROR: { lv_left } object(s) left, { lv_error } (see PULL_LOG)|
