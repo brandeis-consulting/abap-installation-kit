@@ -14,16 +14,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import {
-  UserError, Repo, serializeObject, deserializeObject, stripCdsComments, WRITTEN,
+  UserError, Repo, serializeObject, deserializeObject, tablToDdl, stripCdsComments, WRITTEN,
 } from './abapgit-files.mjs';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // Shown to the agent once per session (MCP "instructions").
 const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Workflow: info (layout, packages) -> '
   + 'write_objects with all objects in one call (new packages in "packages", parent as info shows) and "commit": '
-  + 'it checks references of the written objects and commits + pushes only if clean. Changes: read_objects (all '
-  + 'needed in one call) -> write_objects with "edits" (only the changed lines) and "commit".Errors name only the failed objects: resend just those. '
+  + 'it checks references of the written objects and commits + pushes only if clean. Changes: no info needed - read_objects (all '
+  + 'needed in one call) -> write_objects with "edits" (only the changed lines) and "commit". Errors name only the failed objects: resend just those. '
   + 'check/commit_push only for separate use. No need to list or read files yourself.';
 
 // ---------------------------------------------------------------------------
@@ -44,9 +44,8 @@ const TOOLS = [
     description: 'Create/update ABAP objects as abapGit files. Complete format, no need to read examples. '
       + 'All: type,name,package (default: see "package"),description (default for sources: @EndUserText.label); source for DDLS,DCLS,BDEF,SRVD,DDLX,CLAS,INTF,PROG,FUGR. '
       + 'CLAS +testclasses,localsImp,localsDef. '
-      + 'TABL fields[{name,key?,notNull?,type (data element|abap.char(10)|abap.dats|abap.int1...),reference (curr/quan only)}|{include,group}], '
-      + 'optional deliveryClass (A default),enhancementCategory (notExtensible default|notClassified|characterLike|characterLikeOrNumeric|any),'
-      + 'dataMaintenance (restricted default|allowed|notAllowed|display),tableCategory (transparent default|structure). '
+      + 'TABL: source = table DDL as in ADT (@EndUserText.label, @AbapCatalog.enhancement.category/deliveryClass/dataMaintenance, '
+      + 'define table x { key client : abap.clnt not null; f : abap.char(10); ... }) - or fields[{name,key?,notNull?,type,reference}]. '
       + 'SRVB serviceDefinition, optional bindingType (odataV4Ui default|odataV4WebApi|odataV2Ui|odataV2WebApi),serviceVersion (1 default),published (true default). '
       + 'DTEL domain|dataType+length,labels; DOMA dataType,length,values; MSAG messages. '
       + 'delete:true; edits[{old,new,key?}] instead of source for small changes (old exactly once). '
@@ -65,7 +64,7 @@ const TOOLS = [
   },
   {
     name: 'read_objects',
-    description: 'Read objects as the JSON write_objects accepts (edit, write back).',
+    description: 'Read objects as the JSON write_objects accepts (tables as DDL source); change them with edits.',
     inputSchema: {
       type: 'object',
       properties: { repo: REPO, objects: { type: 'array', items: S, description: '"TYPE:NAME" or "NAME"' } },
@@ -269,11 +268,14 @@ function writeObjects(args) {
 // "edits": [{old, new}] on the source of an existing object instead of the whole source
 // (fewer output tokens for small changes). Each "old" must occur exactly once; the edits
 // apply in order. "key" selects another source part (CLAS: testclasses, localsImp, ...).
+// Agent view of an object: tables as DDL source (like CDS), everything else as deserialize gives it.
+const view = (j) => (j?.type === 'TABL' ? tablToDdl(j) : j);
+
 function applyEdits(repo, o, id) {
   if (!Array.isArray(o.edits) || !o.edits.length) throw new UserError('"edits" must be a non-empty array of {old, new}');
   const existing = repo.get(String(o.type).toUpperCase(), String(o.name).toUpperCase());
   if (!existing) throw new UserError('edits need an existing object - send "source" for a new one');
-  const cur = deserializeObject(repo, existing);
+  const cur = view(deserializeObject(repo, existing));
   const out = { ...o }; delete out.edits;
   for (const [i, e] of o.edits.entries()) {
     const key = e?.key || 'source';
@@ -325,7 +327,7 @@ function readObjects(args) {
     const name = n.toUpperCase();
     const hits = t ? [repo.get(t.toUpperCase(), name)].filter(Boolean) : [...repo.objects.values()].filter((o) => o.name === name);
     if (!hits.length) missing.push(s);
-    for (const o of hits) out.push(deserializeObject(repo, o));
+    for (const o of hits) out.push(view(deserializeObject(repo, o)));
   }
   const text = JSON.stringify({ objects: out });
   if (missing.length) return { text: `NOT FOUND: ${missing.join(', ')}\n${text}`, isError: !out.length };

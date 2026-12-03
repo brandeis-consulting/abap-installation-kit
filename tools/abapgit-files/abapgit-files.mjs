@@ -1044,6 +1044,83 @@ function tablFieldOut(e, table) {
 }
 // Generated DD03P list; on an existing table the values the system derives
 // (VALEXI, SHLPORIGIN, DDTEXT) are kept for fields whose type did not change.
+
+// TABL as table DDL (the ADT / ARC-1 form) -> the JSON keys tablBuild understands:
+// @EndUserText.label, @AbapCatalog.enhancement.category, .deliveryClass, .dataMaintenance;
+// "define table|structure name { [key] field : type [not null]; [key] include x; }";
+// @Semantics.amount.currencyCode / .quantity.unitOfMeasure : 'tab.field' before a field = "reference".
+const DDL_EXCLASS = { NOT_CLASSIFIED: 'notClassified', NOT_EXTENSIBLE: 'notExtensible', EXTENSIBLE_CHARACTER: 'characterLike',
+  EXTENSIBLE_CHARACTER_NUMERIC: 'characterLikeOrNumeric', EXTENSIBLE_ANY: 'any' };
+const DDL_MAINT = { RESTRICTED: 'restricted', ALLOWED: 'allowed', NOT_ALLOWED: 'notAllowed', LIMITED: 'display', DISPLAY: 'display' };
+const DDL_ANN = /@([\w.]+)\s*:\s*('(?:[^']|'')*'|#?[\w.]+)/g;
+const ddlAnnotations = (txt) => [...txt.matchAll(DDL_ANN)]
+  .map((m) => [m[1].toLowerCase(), m[2].replace(/^'|'$/g, '').replace(/''/g, "'").replace(/^#/, '')]);
+export function tablFromDdl(src, name) {
+  const t = String(src).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const head = t.match(/define\s+(table|structure)\s+([\w/]+)\s*\{/i)
+    || fail(`TABL ${name}: "source" must be table DDL: define table ${name.toLowerCase()} { key client : abap.clnt not null; ... }`);
+  if (head[2].toUpperCase() !== name) fail(`TABL ${name}: source defines ${head[2]}`);
+  const out = { tableCategory: head[1].toLowerCase() === 'table' ? 'transparent' : 'structure' };
+  for (const [k, v] of ddlAnnotations(t.slice(0, head.index))) {
+    if (k === 'endusertext.label') out.description = v;
+    else if (k === 'abapcatalog.enhancement.category') out.enhancementCategory = DDL_EXCLASS[v.toUpperCase()] ?? v;
+    else if (k === 'abapcatalog.deliveryclass' && out.tableCategory === 'transparent') out.deliveryClass = v;
+    else if (k === 'abapcatalog.datamaintenance') out.dataMaintenance = DDL_MAINT[v.toUpperCase()] ?? v;
+  }
+  const body = t.slice(head.index + head[0].length, t.lastIndexOf('}'));
+  out.fields = [];
+  for (let stmt of body.split(';')) {
+    stmt = stmt.trim();
+    if (!stmt) continue;
+    let reference;
+    for (const [k, v] of ddlAnnotations(stmt)) if (/^semantics\.(amount\.currencycode|quantity\.unitofmeasure)$/.test(k)) reference = v;
+    stmt = stmt.replace(DDL_ANN, '').trim();
+    let m = stmt.match(/^(key\s+)?include\s+([\w/]+)(?:\s+with\s+suffix\s+\w+)?$/i);
+    if (m) { out.fields.push({ include: m[2], ...(m[1] ? { key: true } : {}) }); continue; }
+    m = stmt.match(/^(key\s+)?([\w/]+)\s*:\s*([\w/]+(?:\.\w+)?(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)(\s+not\s+null)?$/i)
+      || fail(`TABL ${name}: cannot read "${stmt.replace(/\s+/g, ' ')}" (expected [key] name : type [not null])`);
+    const f = { name: m[2].toLowerCase(), type: m[3].replace(/\s+/g, '') };
+    if (m[1]) f.key = true;
+    if (m[4]) f.notNull = true;
+    if (reference) f.reference = reference;
+    out.fields.push(f);
+  }
+  return out;
+}
+
+
+// TABL JSON (deserialize) -> table DDL "source", so agents read and edit tables like CDS
+// (edits on single lines). Keys DDL cannot express stay JSON next to "source".
+const DDL_EXCLASS_OUT = Object.fromEntries(Object.entries(DDL_EXCLASS).map(([k, v]) => [v, k]));
+const DDL_MAINT_OUT = { restricted: 'RESTRICTED', allowed: 'ALLOWED', notAllowed: 'NOT_ALLOWED', display: 'LIMITED' };
+export function tablToDdl(j) {
+  if (!Array.isArray(j.fields) || j.xml !== undefined) return j;
+  const simple = (f) => Object.keys(f).every((k) => ['name', 'key', 'notNull', 'type', 'reference', 'include', 'group'].includes(k)) && !f.group;
+  if (!j.fields.every(simple)) return j;
+  const isTable = (j.tableCategory ?? 'transparent') === 'transparent';
+  const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const lines = [];
+  if (j.description !== undefined) lines.push(`@EndUserText.label : ${q(j.description)}`);
+  lines.push(`@AbapCatalog.enhancement.category : #${DDL_EXCLASS_OUT[j.enhancementCategory ?? 'notExtensible'] ?? j.enhancementCategory}`);
+  if (isTable) {
+    lines.push('@AbapCatalog.tableCategory : #TRANSPARENT');
+    lines.push(`@AbapCatalog.deliveryClass : #${j.deliveryClass ?? 'A'}`);
+    lines.push(`@AbapCatalog.dataMaintenance : #${DDL_MAINT_OUT[j.dataMaintenance ?? 'restricted'] ?? j.dataMaintenance}`);
+  }
+  lines.push(`define ${isTable ? 'table' : 'structure'} ${j.name.toLowerCase()} {`);
+  for (const f of j.fields) {
+    if (f.include) { lines.push(`  ${f.key ? 'key ' : ''}include ${String(f.include).toLowerCase()};`); continue; }
+    const type = /^abap\./i.test(f.type) ? f.type.toLowerCase() : String(f.type).toLowerCase();
+    if (f.reference) lines.push(`  @Semantics.${/^abap\.quan/i.test(type) ? 'quantity.unitOfMeasure' : 'amount.currencyCode'} : ${q(String(f.reference).toLowerCase())}`);
+    const notNull = f.notNull ?? !!f.key;
+    lines.push(`  ${f.key ? 'key ' : ''}${f.name.toLowerCase()} : ${type}${notNull ? ' not null' : ''};`);
+  }
+  lines.push('}');
+  const out = { ...j, source: lines.join('\n') };
+  for (const k of ['fields', 'description', 'enhancementCategory', 'deliveryClass', 'dataMaintenance', 'tableCategory']) delete out[k];
+  return out;
+}
+
 function tablFields(fields, old, c) {
   if (!Array.isArray(fields) || !fields.length) fail(`TABL ${c.name}: "fields" must be a non-empty array`);
   const gen = fields.map((f) => tablField(f, c.name, c));
@@ -1403,6 +1480,10 @@ function serializeObject(repo, o, { dryRun = false, abapLanguageVersion: default
   const type = String(o.type || fail('object without "type"')).toUpperCase();
   const name = String(o.name || fail('object without "name"')).toUpperCase();
   const h = handlerFor(type);
+  if (type === 'TABL' && typeof o.source === 'string' && o.fields === undefined) {
+    const { source, ...rest } = o;
+    o = { ...tablFromDdl(source, name), ...rest };
+  }
   const aliased = [];
   for (const [a, k] of Object.entries(KEY_ALIASES)) {
     if (a in o && !(k in o) && (KNOWN_KEYS.has(k) || k in h.sources) && !KNOWN_KEYS.has(a) && !(a in h.sources)) {

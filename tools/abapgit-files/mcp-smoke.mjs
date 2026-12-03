@@ -240,6 +240,20 @@ try {
   r = await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_ALIAS', enhancement: 'x' }] });
   ok(r.isError && /did you mean "enhancementCategory"/.test(r.text), 'write_objects: unknown key gets a hint', r.text);
   await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_ALIAS', delete: true }] });
+  // TABL as table DDL: same files as the JSON form, read back as DDL, changed by edits
+  const tablFiles = (n) => fs.readdirSync(path.join(repo, 'src', 'zsmoke_app')).filter((f) => f.startsWith(`${n}.`))
+    .map((f) => fs.readFileSync(path.join(repo, 'src', 'zsmoke_app', f), 'utf8').replaceAll(n.toUpperCase(), 'X').replaceAll(n, 'x')).join('|');
+  r = await call('write_objects', { repo, objects: [
+    { type: 'TABL', name: 'ZSMOKE_TJ', package: 'ZSMOKE_APP', description: 'Same',
+      fields: [{ name: 'client', key: true, type: 'abap.clnt' }, { name: 'id', key: true, type: 'abap.char(10)' }, { name: 'due', type: 'abap.dats' }] },
+    { type: 'TABL', name: 'ZSMOKE_TD', package: 'ZSMOKE_APP',
+      source: "@EndUserText.label : 'Same'\n@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE\n@AbapCatalog.tableCategory : #TRANSPARENT\n@AbapCatalog.deliveryClass : #A\n@AbapCatalog.dataMaintenance : #RESTRICTED\ndefine table zsmoke_td {\n  key client : abap.clnt not null;\n  key id : abap.char(10) not null;\n  due : abap.dats;\n}" }] });
+  ok(!r.isError && tablFiles('zsmoke_tj') === tablFiles('zsmoke_td'), 'write_objects: TABL from DDL = TABL from fields', r.text);
+  r = await call('read_objects', { repo, objects: ['TABL:ZSMOKE_TJ'] });
+  ok(/define table zsmoke_tj/.test(r.text) && !/"fields"/.test(r.text), 'read_objects: TABL comes as DDL source', r.text);
+  r = await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_TJ', edits: [{ old: '  due : abap.dats;', new: '  due : abap.dats;\n  prio : abap.int1;' }] }] });
+  ok(!r.isError && /updated TABL:ZSMOKE_TJ/.test(r.text) && /PRIO/.test(tablFiles('zsmoke_tj')), 'write_objects: TABL edits on the DDL', r.text);
+  await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_TJ', delete: true }, { type: 'TABL', name: 'ZSMOKE_TD', delete: true }] });
   r = await call('write_objects', { repo, package: 'ZSMOKE_APP', objects: [{ type: 'DDLS', name: 'ZI_SMOKE_DEF',
     source: "@EndUserText.label: 'Default label'\ndefine view entity ZI_Smoke_Def as select from zsmoke_root { key uuid as Uuid }" }] });
   ok(!r.isError && /created DDLS:ZI_SMOKE_DEF/.test(r.text), 'write_objects: package from "package" argument', r.text);
