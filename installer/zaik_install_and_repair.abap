@@ -858,7 +858,7 @@ CLASS lcl_kit DEFINITION FINAL.
              devclass TYPE devclass,
              info     TYPE c LENGTH 255,
              action   TYPE c LENGTH 30,
-             result   TYPE c LENGTH 255,
+             result_text TYPE c LENGTH 255,
              risk     TYPE c LENGTH 8,
            END OF ty_run_item,
            BEGIN OF ty_repo,
@@ -6573,7 +6573,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                          devclass = ls_issue-devclass
                                          info     = ls_issue-info
                                          action   = ls_issue-action
-                                         result   = ls_issue-result
+                                         result_text = ls_issue-result
                                          risk     = ls_issue-risk ).
       MOVE-CORRESPONDING ls_item TO <ls_item>.
     ENDLOOP.
