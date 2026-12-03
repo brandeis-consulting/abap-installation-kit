@@ -1021,6 +1021,7 @@ CLASS lcl_kit DEFINITION FINAL.
                                    RETURNING VALUE(r) TYPE string.
     METHODS record_objects IMPORTING it_objects TYPE tt_inactive RETURNING VALUE(r) TYPE string.
     METHODS remove_ghosts IMPORTING i_package TYPE devclass RETURNING VALUE(r) TYPE i.
+    METHODS delete_unused_otr IMPORTING i_package TYPE devclass i_long TYPE abap_bool.
     METHODS in_set IMPORTING i_name TYPE csequence i_devclass TYPE devclass OPTIONAL
                    RETURNING VALUE(r) TYPE abap_bool.
     METHODS select_tadir IMPORTING i_object TYPE trobjtype
@@ -2193,6 +2194,10 @@ CLASS lcl_kit IMPLEMENTATION.
       ( object = 'AUTH' table = 'AUTHX'            field = 'FIELDNAME' )
       ( object = 'SAJC' table = 'APJ_W_JCE_ROOT'   field = 'JOB_CATALOG_ENTRY_NAME' )
       ( object = 'SAJT' table = 'APJ_W_JT_ROOT'    field = 'JOB_TEMPLATE_NAME' )
+      " transport object of a maintenance view and authorization class: abapGit deletes the
+      " object but can leave the directory entry (uninstall stops with objects left)
+      ( object = 'TOBJ' table = 'OBJH'             field = 'OBJECTNAME' )
+      ( object = 'SUSC' table = 'TOBC'             field = 'OCLSS' )
       " OTR texts: TADIR name = package. A pull into a Standard ABAP package can leave an
       " entry without texts that abapGit never deletes (uninstall stops with objects left)
       ( object = 'SOTR' table = 'SOTR_HEAD'        field = 'PAKET' )
@@ -5571,11 +5576,62 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD delete_unused_otr.
+    " OTR concepts of the package that no object uses (SOTR_USE/SOTR_USEU): whole concept via the
+    " OTR API in its master language, recorded in P_TRKORR; a refusal leaves the entry (PULL_LOG)
+    DATA lt_concepts TYPE STANDARD TABLE OF sotr_conc WITH EMPTY KEY.
+    DATA lt_used     TYPE STANDARD TABLE OF sotr_conc WITH EMPTY KEY.
+    DATA lv_langu    TYPE spras.
+    IF i_long = abap_true.
+      SELECT concept FROM sotr_headu WHERE paket = @i_package INTO TABLE @lt_concepts.
+      IF lt_concepts IS NOT INITIAL.
+        SELECT DISTINCT concept FROM sotr_useu FOR ALL ENTRIES IN @lt_concepts
+          WHERE concept = @lt_concepts-table_line INTO TABLE @lt_used.
+      ENDIF.
+    ELSE.
+      SELECT concept FROM sotr_head WHERE paket = @i_package INTO TABLE @lt_concepts.
+      IF lt_concepts IS NOT INITIAL.
+        SELECT DISTINCT concept FROM sotr_use FOR ALL ENTRIES IN @lt_concepts
+          WHERE concept = @lt_concepts-table_line INTO TABLE @lt_used.
+      ENDIF.
+    ENDIF.
+    LOOP AT lt_concepts INTO DATA(lv_concept).
+      CHECK NOT line_exists( lt_used[ table_line = lv_concept ] ).
+      IF i_long = abap_true.
+        SELECT SINGLE crea_lan FROM sotr_headu WHERE concept = @lv_concept INTO @lv_langu.
+      ELSE.
+        SELECT SINGLE crea_lan FROM sotr_head WHERE concept = @lv_concept INTO @lv_langu.
+      ENDIF.
+      CALL FUNCTION 'BTFR_DELETE_SINGLE_TEXT'
+        EXPORTING
+          concept                  = lv_concept
+          langu                    = lv_langu
+          flag_string              = i_long
+          flag_correction_entry    = xsdbool( p_trkorr IS NOT INITIAL )
+          corr_num                 = p_trkorr
+          use_korrnum_immediatedly = abap_true
+        EXCEPTIONS
+          OTHERS                   = 1.
+      IF sy-subrc <> 0.
+        add( i_prio = 2 i_kind = c_uninst i_category = 'PULL_LOG' i_object = 'DEVC' i_name = CONV #( i_package )
+             i_info = |OTR concept { lv_concept } (package { i_package }) not deleted: { sy-msgid } { sy-msgno } | &&
+                      |{ sy-msgv1 } { sy-msgv2 }| ).
+      ENDIF.
+    ENDLOOP.
+    COMMIT WORK.
+  ENDMETHOD.
+
+
   METHOD remove_ghosts.
     " directory entries (TADIR, worklist) in the package tree whose object no longer exists
     DATA(lt_primary) = primary_tables( ).
     LOOP AT release_content( i_package ) INTO DATA(lv_entry).
       SPLIT lv_entry AT '|' INTO DATA(lv_object) DATA(lv_name) DATA(lv_dummy).
+      IF lv_object = 'SOTR' OR lv_object = 'SOTU'.
+        " OTR texts no object uses any more (e.g. of a deleted exception class): abapGit never
+        " deletes them, so the package keeps its SOTR entry - delete them via the OTR API first
+        delete_unused_otr( i_package = CONV #( lv_name ) i_long = xsdbool( lv_object = 'SOTU' ) ).
+      ENDIF.
       IF lv_object = 'APIS'.
         " API release state: name = object name + type; a ghost when that object is gone
         " (abapGit deletes the object first, then fails on its release state)
