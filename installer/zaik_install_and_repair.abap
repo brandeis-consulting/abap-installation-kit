@@ -3824,7 +3824,9 @@ CLASS lcl_kit IMPLEMENTATION.
       add( i_prio = 0 i_kind = c_struct i_category = 'FAC_MISSING' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = |{ lv_count } Fiori and authorization object(s) in repository packages:{ lv_list }| &&
                     |{ COND string( WHEN lv_count > 5 THEN ` ...` ) } - the installation descriptor names no | &&
-                    |package for them (fioriAuthContent): the next pull would try to delete them and stop| ).
+                    |package for them (fioriAuthContent.{ COND string( WHEN p_fac IS INITIAL THEN `abapCloud`
+                                                                       ELSE `standardAbap` ) } missing): | &&
+                    |the next pull would try to delete them and stop| ).
       RETURN.
     ENDIF.
     " nothing there yet, but publishing a service binding of the repositories creates it
@@ -4570,8 +4572,16 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD fac_target.
-    " by the language version the package really has (also for a package the descriptor no longer
-    " knows, e.g. of an earlier name): Standard ABAP content needs the Standard ABAP package
+    " a package of the descriptor structure: by the language version the descriptor gives it - a pull
+    " can reset the package (abapGit deserializes package.devc.xml: Standard ABAP, HOME, no parent)
+    " and the package repair (prio 1) must not be blocked by a wrong FAC_MISSING (prio 0)
+    DATA(lt_expected) = expected_packages( ).
+    IF line_exists( lt_expected[ devclass = i_devclass ] ).
+      r = COND #( WHEN is_standard( i_devclass ) = abap_true THEN p_facnac ELSE p_fac ).
+      RETURN.
+    ENDIF.
+    " otherwise by the language version the package really has (e.g. a package of an earlier name):
+    " Standard ABAP content needs the Standard ABAP package
     SELECT SINGLE package_kind FROM tdevc WHERE devclass = @i_devclass INTO @DATA(lv_kind).
     r = COND #( WHEN sy-subrc = 0 AND lv_kind = space THEN p_facnac
                 WHEN sy-subrc = 0                     THEN p_fac
@@ -5626,11 +5636,22 @@ CLASS lcl_kit IMPLEMENTATION.
 
     SORT lt_messages.
     DELETE ADJACENT DUPLICATES FROM lt_messages.
+    DATA(lv_left) = lines( release_content( CONV #( i_name ) ) ).
+    " API release states (APIS) go with their object: abapGit then reports "Object id ... does not
+    " exist" for each - harmless when nothing is left, one summary row instead of two per object
+    DATA(lv_apis) = 0.
     LOOP AT lt_messages INTO DATA(lv_message).
+      IF lv_left = 0 AND lv_message CP '* APIS *'.
+        lv_apis += 1.
+        CONTINUE.
+      ENDIF.
       add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
            i_info = lv_message ).
     ENDLOOP.
-    DATA(lv_left) = lines( release_content( CONV #( i_name ) ) ).
+    IF lv_apis > 0.
+      add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
+           i_info = |{ lv_apis } message(s) on API release states (APIS) of deleted objects ignored (harmless)| ).
+    ENDIF.
     " decisive is what is left, not abapGit's message about an object that is gone anyway
     r = COND #( WHEN lv_left > 0 THEN |ERROR: { lv_left } object(s) left, { lv_error } (see PULL_LOG)|
                 ELSE |All objects deleted in { lv_pass } pass(es), deletion recorded in | &&
