@@ -44,7 +44,9 @@ settings come from the installation descriptor (and can be passed with `SUBMIT`,
    (column EXPLAIN).
 6. Uncheck **Test run only** and check **Do everything needed** (P_FORCE), F8 again. No popups: the run executes
    all steps including the critical ones. Without P_FORCE it executes the safe steps only; critical ones stay
-   open (GO NEEDED) and run with a click on the row.
+   open (GO NEEDED) and run with a click on the row. In a system that is not on the state of the repositories
+   (e.g. changed by hand), a real run executes every safe step at once: run single steps instead with a click in
+   the action column of the test run's list.
 7. The summary row at the top shows the verdict: green = nothing open, yellow = steps open or a warning, red =
    errors. After a real installation the kit runs the unit tests (risk level harmless) and ATC with the system
    default check variant for every repository (rows `VERIFY_UNIT`, `VERIFY_ATC`; switch off with `p_verify`).
