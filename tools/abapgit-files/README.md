@@ -59,7 +59,7 @@ objects in one tool call instead of shelling out to the CLI with JSON files.
 | Tool | Input | Result |
 |------|-------|--------|
 | `info` | `repo` | layout: which package the starting folder is, each package with folder, parent, language version and object count, and descriptor packages not yet in the repo. Saves the agent from listing files. |
-| `write_objects` | `repo`, `objects` (per-object JSON as below), optional `packages` (`[{name, description, parent}]`, created first) | `OK: ...` or `ERRORS: ...`, then one line per object (`created`/`updated`/`unchanged`/`deleted`, files, `WARN:`). A failing object does not stop the others; its line says what to fix. |
+| `write_objects` | `repo`, `objects` (per-object JSON as below), optional `packages` (`[{name, description, parent}]`, created first), optional `commit` (commit message) | `OK: ...` or `ERRORS: ...`, then one line per object (`created`/`updated`/`unchanged`/`deleted`, files, `WARN:`). A failing object does not stop the others; its line says what to fix. Then the reference check of the written objects (as `check`). With `commit`: the written folders are committed and pushed in the same call, only if there is no error and no check problem. |
 | `read_objects` | `repo`, `objects` (`["TYPE:NAME", "NAME"]`) | compact JSON as `deserialize`, to edit and write back |
 | `check` | `repo`, optional `package` (with sub-packages) | local check without SAP: names referenced in CDS (`select from`, `join`, `projection on`, `composition of`, `association to`, `redirected to`), BDEF (`define behavior for`, `persistent table`, `draft table`, `implementation in class`), SRVD (`expose`), DDLX, DCLS, SRVB and behavior pools exist in the repo; names not starting with Z/Y count as SAP objects; names found in another abapGit clone next to the repo are reported as info. Also: declared name = file name (DDLS, CLAS, INTF, SRVD, BDEF), XML parses. Runs the `abaplint` CLI in addition if it is installed. |
 | `commit_push` | `repo`, `message`, optional `paths` (default: starting folder and `installer/`) | `OK <hash> pushed to <branch>` or the git error. Pushes the current branch, never forces. |
@@ -82,7 +82,9 @@ they are part of the agent's context on every call. The per-type keys are listed
 in this README; error messages name the wrong key or missing value.
 
 On `initialize` the server sends short instructions (workflow `info` ->
-`write_objects` -> `check` -> `commit_push`). `bindingType` of SRVB also accepts
+`write_objects` with `commit`; `check` and `commit_push` remain for separate use).
+Every tool call is a model turn that re-reads the whole context, so fewer calls
+save more than shorter results. `bindingType` of SRVB also accepts
 spellings such as `ODATA_V4_UI` or `OData V4 - UI`.
 
 Folder logic `FULL`: the package of the starting folder is the repository package

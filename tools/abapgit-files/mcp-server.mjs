@@ -21,8 +21,10 @@ const VERSION = '1.1.0';
 
 // Shown to the agent once per session (MCP "instructions").
 const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Workflow: info (layout, packages) -> '
-  + 'write_objects (all objects in one call; new packages in "packages", parent as info shows) -> check -> commit_push. '
-  + 'Errors name only the failed objects: resend just those. No need to list or read files yourself.';
+  + 'write_objects with all objects in one call (new packages in "packages", parent as info shows) and "commit": '
+  + 'it checks references of the written objects and commits + pushes only if clean. Changes: read_objects (all '
+  + 'needed in one call) -> write_objects. Errors name only the failed objects: resend just those. '
+  + 'check/commit_push only for separate use. No need to list or read files yourself.';
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -49,6 +51,7 @@ const TOOLS = [
         repo: REPO,
         objects: { type: 'array', items: { type: 'object' } },
         packages: { type: 'array', items: { type: 'object' }, description: 'New packages first: [{name,description,parent}]' },
+        commit: { type: 'string', description: 'Commit message: commit + push the written folders if no error/problem' },
       },
       required: ['repo', 'objects'],
     },
@@ -171,12 +174,13 @@ function writeObjects(args) {
   const all = [...pkgs, ...objects];
   const list = [...all.filter((o) => String(o?.type).toUpperCase() === 'DEVC'), ...all.filter((o) => String(o?.type).toUpperCase() !== 'DEVC')];
   const lines = [];
-  let errors = 0; const count = {};
+  let errors = 0; const count = {}; const touched = [];
   for (const o of list) {
     const id = `${String(o?.type ?? '?').toUpperCase()}:${String(o?.name ?? '?').toUpperCase()}`;
     try {
       const r = serializeObject(repo, o, {});
       repo.scan();
+      if (r.action !== 'deleted') touched.push(id);
       count[r.action] = (count[r.action] || 0) + 1;
       let line = `${r.action} ${r.object}`;
       if (r.written.length) line += ` ${fileList(repo, r.written)}`;
@@ -193,7 +197,21 @@ function writeObjects(args) {
   const summary = Object.entries(count).map(([k, n]) => `${n} ${k}`).join(', ');
   const head = errors ? `ERRORS: ${errors} of ${list.length} failed (others written${summary ? `: ${summary}` : ''}); fix and resend only the failed ones`
     : `OK: ${summary || 'nothing to do'}`;
-  return { text: [head, ...lines].join('\n'), isError: errors > 0 };
+  // Reference check of the written objects (local, milliseconds): saves a separate check call.
+  const scope = touched.map((k) => repo.objects.get(k)).filter(Boolean);
+  const { problems } = checkObjects(repo, scope);
+  const tail = [problems.length ? `CHECK: ${problems.length} problem(s)` : `check: OK (${scope.length} written objects)`, ...problems];
+  // Optional commit + push in the same call, only when everything is clean.
+  if (args.commit !== undefined) {
+    if (errors || problems.length) tail.push('not committed: fix the errors/problems first');
+    else {
+      const dirs = [...new Set(scope.map((o) => o.dir))].map((d) => rel(repo, d));
+      const c = commitPush({ repo: repo.root, message: String(args.commit), paths: dirs.length ? dirs : undefined });
+      tail.push(c.text);
+      if (c.isError) return { text: [head, ...lines, ...tail].join('\n'), isError: true };
+    }
+  }
+  return { text: [head, ...lines, ...tail].join('\n'), isError: errors > 0 || problems.length > 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +317,17 @@ function check(args) {
     if (!dir) throw new UserError(`package ${args.package} not found in repo`);
     scope = scope.filter((o) => o.dir === dir || o.dir.startsWith(dir + path.sep));
   }
+  const { problems, found } = checkObjects(repo, scope);
+  const lines = [problems.length ? `PROBLEMS: ${problems.length} (${scope.length} objects checked)` : `OK: ${scope.length} objects checked`, ...problems];
+  if (found.size) lines.push(`info: ${[...found].map(([r, n]) => `${n} reference(s) found in ../${r}`).join(', ')} (must be installed first)`);
+  const lint = runAbaplint(repo, args.package ? repo.pkgDirs.get(String(args.package).toUpperCase()) : null);
+  if (lint) lines.push(lint);
+  return { text: lines.join('\n') };
+}
+
+// Reference and name check of the given objects; problems as lines, found = names that
+// exist only in a sibling clone (dependency), per clone.
+function checkObjects(repo, scope) {
   const names = new Set([...repo.objects.values()].map((o) => o.name));
   const problems = []; const missing = [];
   for (const o of scope) {
@@ -341,11 +370,7 @@ function check(args) {
       else problems.push(`${x.id}: ${x.label} ${x.name} - not in repo`);
     }
   }
-  const lines = [problems.length ? `PROBLEMS: ${problems.length} (${scope.length} objects checked)` : `OK: ${scope.length} objects checked`, ...problems];
-  if (found.size) lines.push(`info: ${[...found].map(([r, n]) => `${n} reference(s) found in ../${r}`).join(', ')} (must be installed first)`);
-  const lint = runAbaplint(repo, args.package ? repo.pkgDirs.get(String(args.package).toUpperCase()) : null);
-  if (lint) lines.push(lint);
-  return { text: lines.join('\n') };
+  return { problems, found };
 }
 
 // abaplint CLI, only if installed (skipped silently otherwise). Run through the shell

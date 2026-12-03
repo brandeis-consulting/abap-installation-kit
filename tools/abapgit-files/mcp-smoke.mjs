@@ -198,6 +198,13 @@ try {
     ok(g(repo, 'log', '-1', '--format=%B').stdout.startsWith('Add smoke objects\n\nCreated by'), 'commit_push: message kept');
     r = await call('commit_push', { repo, message: 'nothing' });
     ok(r.isError && /nothing staged/.test(r.text), 'commit_push: nothing to commit is an error', r.text);
+    // write_objects with "commit": checked, committed and pushed in one call
+    r = await call('write_objects', { repo, commit: 'Add ZIF_SMOKE_C', objects: [{ type: 'INTF', name: 'ZIF_SMOKE_C', package: 'ZSMOKE_APP', description: 'Smoke C', source: 'INTERFACE zif_smoke_c PUBLIC.\nENDINTERFACE.' }] });
+    const head2 = g(repo, 'rev-parse', '--short', 'HEAD').stdout.trim();
+    ok(!r.isError && /check: OK \(1 written/.test(r.text) && r.text.includes(`OK ${head2} pushed`) && g(remote, 'rev-parse', '--short', 'HEAD').stdout.trim() === head2, 'write_objects commit: checked, committed, pushed', r.text);
+    r = await call('write_objects', { repo, commit: 'Must not be committed', objects: [{ type: 'DDLS', name: 'ZI_SMOKE_BADREF', package: 'ZSMOKE_APP', description: 'Bad ref', source: 'define view entity ZI_Smoke_BadRef as select from zsmoke_nope { key uuid as Uuid }' }] });
+    ok(r.isError && /CHECK: 1 problem/.test(r.text) && /not committed/.test(r.text) && g(repo, 'rev-parse', '--short', 'HEAD').stdout.trim() === head2, 'write_objects commit: problem -> not committed', r.text);
+    await call('write_objects', { repo, objects: [{ type: 'DDLS', name: 'ZI_SMOKE_BADREF', delete: true }] });
   } else console.log('skip commit_push (git not found)');
 
   // 9. repository package below the root package (descriptor repositories[].package = src/)
