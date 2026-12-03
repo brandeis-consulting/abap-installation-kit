@@ -91,7 +91,8 @@
 *&                it has another parent: the same, CRITICAL
 *&  PKG_ATTR      software component, transport layer and change
 *&                recording differ from the template of the same language
-*&                version (P_TPLAC / P_TPLNAC, they differ per system);
+*&                version (P_TPLAC / P_TPLNAC, they differ per system;
+*&                without template: the root package);
 *&                Standard ABAP needs a component that allows it
 *&                (ABAP_LANGU_SWCMP), else HOME. Set via
 *&                IF_PACKAGE->SET_ALL_ATTRIBUTES, recorded in P_TRKORR
@@ -457,7 +458,9 @@ CLASS lcl_descriptor IMPLEMENTATION.
         gv_error = |Repository URL '{ i_url }' is not a GitHub repository (https://github.com/<owner>/<repository>)|.
         RETURN.
       ENDIF.
-      fetch( EXPORTING i_url = gv_source IMPORTING e_json = lv_json e_error = gv_error ).
+      GET TIME STAMP FIELD DATA(lv_now).
+      fetch( EXPORTING i_url = |{ gv_source }{ COND string( WHEN gv_source CS '?' THEN `&` ELSE `?` ) }t={ lv_now }|
+             IMPORTING e_json = lv_json e_error = gv_error ).
       " not readable (e.g. the SSL setup does not trust raw.githubusercontent.com): through abapGit,
       " which reads the repository from github.com like for every pull
       IF gv_error IS NOT INITIAL AND to_lower( condense( CONV string( i_url ) ) ) NP '*.json'.
@@ -548,6 +551,10 @@ CLASS lcl_descriptor IMPLEMENTATION.
       RETURN.
     ENDIF.
     lo_client->request->set_method( 'GET' ).
+    " raw.githubusercontent.com caches a file for some minutes: right after a push the old descriptor
+    " came back. A query parameter per call and no-cache ask the CDN for the current version
+    lo_client->request->set_header_field( name = 'Cache-Control' value = 'no-cache' ).
+    lo_client->request->set_header_field( name = 'Pragma'        value = 'no-cache' ).
     lo_client->send( EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc = 0.
       lo_client->receive( EXCEPTIONS OTHERS = 1 ).
@@ -4162,13 +4169,18 @@ CLASS lcl_kit IMPLEMENTATION.
         INTO CORRESPONDING FIELDS OF @es_attr.
       e_source = |rule, template { lv_template }|.
     ELSE.
-      " no template (or the template itself): keep component and transport layer; a package
-      " that does not exist yet (e.g. after an uninstall the templates are gone too) takes
-      " them from the root package, a package that moves to a new parent (I_LIKE) from that one
-      SELECT SINGLE dlvunit, pdevclass FROM tdevc
-        WHERE devclass = @( COND devclass( WHEN i_like IS NOT INITIAL THEN i_like ELSE i_devclass ) )
+      " no template (or the template itself): component and transport layer of the root package -
+      " a package of the tree in another component (e.g. HOME, as abapGit creates a missing package)
+      " cannot use the project's ABAP Cloud objects ("use of ... not permitted"); a package that moves
+      " to a new parent (I_LIKE) takes them from that one; the root package keeps its own
+      DATA(lv_like) = COND devclass( WHEN i_like IS NOT INITIAL THEN i_like
+                                     WHEN i_devclass <> p_all AND package_exists( p_all ) = abap_true THEN p_all
+                                     ELSE i_devclass ).
+      SELECT SINGLE dlvunit, pdevclass FROM tdevc WHERE devclass = @lv_like
         INTO CORRESPONDING FIELDS OF @es_attr.
-      e_source = COND #( WHEN i_like IS NOT INITIAL THEN |rule, parent { i_like }| ELSE `rule` ).
+      e_source = COND #( WHEN i_like IS NOT INITIAL THEN |rule, parent { i_like }|
+                         WHEN lv_like = p_all    THEN |rule, root { p_all }|
+                         ELSE `rule` ).
       IF sy-subrc <> 0.
         SELECT SINGLE dlvunit, pdevclass FROM tdevc WHERE devclass = @p_all
           INTO CORRESPONDING FIELDS OF @es_attr.
