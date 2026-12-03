@@ -139,8 +139,8 @@
 *&  REPO_PULL     objects differ from GitHub: pull without popups
 *&                (overwrite yes, data loss no, request P_TRKORR)
 *&  REPO_WAITING  the step waits for an earlier step (hint)
-*&  REPO_ERROR    abapGit error, e.g. private repository (create it once
-*&                in abapGit with login, then run the kit again)
+*&  REPO_ERROR    abapGit error, e.g. private repository (GitHub user and
+*&                token with read access: P_GITUSR, P_GITTOK - not stored)
 *&  INACTIVE      inactive objects below the root: mass activation in up
 *&                to 5 passes while the number decreases (without packages
 *&                of a newer release); objects not yet recorded are put
@@ -382,6 +382,19 @@ SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE t_b03.
     SELECTION-SCREEN COMMENT 3(75) t_lpusr FOR FIELD p_lpusr.
   SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b3.
+
+" private repositories only: GitHub user and token (read access), for this run only - the kit
+" stores neither (abapGit gets them for the session, the descriptor read sends the token)
+SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE t_b04.
+  SELECTION-SCREEN BEGIN OF LINE.
+    SELECTION-SCREEN COMMENT 1(31) t_gitusr FOR FIELD p_gitusr.
+    PARAMETERS p_gitusr TYPE c LENGTH 60 LOWER CASE.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    SELECTION-SCREEN COMMENT 1(31) t_gittok FOR FIELD p_gittok.
+    PARAMETERS p_gittok TYPE c LENGTH 255 LOWER CASE.
+  SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b4.
 
 " Not on the screen - SUBMIT and jobs only (the dialog takes the values of the installation
 " descriptor; P_FORCE is the go for critical steps). F1 texts: method SHOW_HELP and the header.
@@ -661,6 +674,10 @@ CLASS lcl_descriptor IMPLEMENTATION.
     " came back. A query parameter per call and no-cache ask the CDN for the current version
     lo_client->request->set_header_field( name = 'Cache-Control' value = 'no-cache' ).
     lo_client->request->set_header_field( name = 'Pragma'        value = 'no-cache' ).
+    " private repository: raw.githubusercontent.com accepts the GitHub token (P_GITTOK)
+    IF p_gittok IS NOT INITIAL.
+      lo_client->request->set_header_field( name = 'Authorization' value = |token { condense( CONV string( p_gittok ) ) }| ).
+    ENDIF.
     lo_client->send( EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc = 0.
       lo_client->receive( EXCEPTIONS OTHERS = 1 ).
@@ -677,7 +694,8 @@ CLASS lcl_descriptor IMPLEMENTATION.
     lo_client->close( EXCEPTIONS OTHERS = 1 ).
     IF lv_code <> 200.
       e_error = |Installation descriptor not found: HTTP { lv_code } { lv_reason } for { i_url } - the repository | &&
-                |needs installer/installation-descriptor.json on branch main (private repository: not readable)|.
+                |needs installer/installation-descriptor.json on branch main (private repository: enter GitHub | &&
+                |user and token with read access)|.
       CLEAR e_json.
     ENDIF.
   ENDMETHOD.
@@ -712,6 +730,18 @@ CLASS lcl_descriptor IMPLEMENTATION.
                    <lv_data>   TYPE xstring.
     CLEAR: et_files, e_error.
     lv_repo = i_repo.
+    " private repository: abapGit's login manager takes the GitHub login for this session
+    IF p_gittok IS NOT INITIAL.
+      DATA(lv_git_user)  = COND string( WHEN p_gitusr IS INITIAL THEN `x-access-token`
+                                        ELSE condense( CONV string( p_gitusr ) ) ).
+      DATA(lv_git_token) = condense( CONV string( p_gittok ) ).
+      TRY.
+          CALL METHOD ('ZCL_ABAPGIT_LOGIN_MANAGER')=>('SET_BASIC')
+            EXPORTING iv_uri = lv_repo iv_username = lv_git_user iv_password = lv_git_token.
+        CATCH cx_root ##CATCH_ALL.
+          " older abapGit without SET_BASIC: the read below reports the missing login
+      ENDTRY.
+    ENDIF.
     TRY.
         CREATE DATA lr_result TYPE ('ZCL_ABAPGIT_GIT_PORCELAIN=>TY_PULL_RESULT').
         ASSIGN lr_result->* TO <ls_result>.
@@ -1318,6 +1348,9 @@ CLASS lcl_kit IMPLEMENTATION.
     t_lpdev  = 'Developer: catalog, launchpad app, SU24 values'.
     t_lpbas  = '... and Basis: role with the catalogs, business catalog'.
     t_lpusr  = '... and My user: assign the role to the user'.
+    t_b04    = 'GitHub login (private repositories only, not stored)'.
+    t_gitusr = 'GitHub user'.
+    t_gittok = 'Token (read access)'.
   ENDMETHOD.
 
 
@@ -1395,6 +1428,12 @@ CLASS lcl_kit IMPLEMENTATION.
       gv_repo_key = lv_repo_key.
     ENDIF.
     LOOP AT SCREEN INTO DATA(ls_screen).
+      " the token is typed blind (shown as asterisks)
+      IF ls_screen-name = 'P_GITTOK'.
+        ls_screen-invisible = 1.
+        MODIFY SCREEN FROM ls_screen.
+        CONTINUE.
+      ENDIF.
       " repository lines: only as many as the descriptor has; required ones cannot be deselected
       " when installing
       IF ( ls_screen-name CP 'P_R+' OR ls_screen-name CP 'T_R+' ) AND ls_screen-name+3(1) CA '12345678'.
@@ -1569,6 +1608,14 @@ CLASS lcl_kit IMPLEMENTATION.
                   `mass activation activates them (e.g. views with errors that are not inactive).`.
         lv_reversible = `Remove them from the worklist.`.
         lv_transport = `Local only; the activation is recorded in a request.`.
+      WHEN 'P_GITUSR' OR 'P_GITTOK'.
+        lv_what = `Only for private repositories: GitHub user and a token with read access to the repositories ` &&
+                  `of the descriptor (fine-grained, read-only, with an expiry date). The kit reads the descriptor ` &&
+                  `with the token and gives both to abapGit for this run. Public repositories need neither.`.
+        lv_critical = `No. Neither value is stored by the kit; a job variant stores what you enter - prefer a ` &&
+                      `dialog run.`.
+        lv_reversible = `Nothing is changed by the login itself.`.
+        lv_transport = `Not transported.`.
       WHEN 'P_FORCE'.
         lv_what = `Do everything needed in one run, without questions: the SAFE steps and every CRITICAL ` &&
                   `category of the chosen mode (a go for all, like S_GO = *). Uninstall: deletes the selected ` &&
@@ -5018,9 +5065,13 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD git_credentials.
-    " public repositories need no login. A private repository is created once in abapGit with
-    " login, then the kit runs again
-    CLEAR: e_user, e_token.
+    " public repositories need no login; a private one needs P_GITUSR and P_GITTOK (a GitHub token
+    " with read access). abapGit gets them via its login manager for this session only
+    e_user  = condense( CONV string( p_gitusr ) ).
+    e_token = condense( CONV string( p_gittok ) ).
+    IF e_token IS NOT INITIAL AND e_user IS INITIAL.
+      e_user = `x-access-token`.   " GitHub accepts any user name with a token
+    ENDIF.
   ENDMETHOD.
 
 
@@ -5558,8 +5609,8 @@ CLASS lcl_kit IMPLEMENTATION.
       IF lv_error IS NOT INITIAL.
         add( i_prio = 2 i_kind = c_install i_category = 'REPO_ERROR' i_object = 'DEVC' i_name = lv_name
              i_info = |{ ls_repo-name }: { lv_error }{ COND string( WHEN lv_token IS INITIAL
-                                                                THEN ` - private repository? Create it once in abapGit ` &&
-                                                                     `with login, then run the kit again` ) }| ).
+                                                                THEN ` - private repository? Enter GitHub user and ` &&
+                                                                     `token (read access) in the block GitHub login` ) }| ).
         APPEND ls_repo-name TO lt_open.
         CONTINUE.
       ENDIF.
@@ -7167,6 +7218,10 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_test.
   lcl_kit=>show_help( 'P_TEST' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_force.
   lcl_kit=>show_help( 'P_FORCE' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_gitusr.
+  lcl_kit=>show_help( 'P_GITUSR' ).
+AT SELECTION-SCREEN ON HELP-REQUEST FOR p_gittok.
+  lcl_kit=>show_help( 'P_GITTOK' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_lpdev.
   lcl_kit=>show_help( 'P_LPDEV' ).
 AT SELECTION-SCREEN ON HELP-REQUEST FOR p_lpbas.
