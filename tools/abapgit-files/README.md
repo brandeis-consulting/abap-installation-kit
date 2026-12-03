@@ -13,8 +13,8 @@ syntax and a trivial JSON shape, not the abapGit XML and file-name conventions.
 - Existing objects: only what the JSON says is changed; every other XML field,
   translation (`.po`) and `.baseinfo` file stays byte-identical.
 - New objects: XML is generated with the values abapGit would write; the ABAP
-  language version is taken from nearby objects (same package, else the package
-  subtree around it).
+  language version is derived deterministically from the package (see
+  [ABAP language version](#abap-language-version)) - never guessed.
 - Line endings: LF as abapGit writes them. If a working-tree file is CRLF
   (`core.autocrlf`), the tool keeps CRLF for that file.
 
@@ -36,6 +36,10 @@ node abapgit-files.mjs deserialize ../abap-prc --all --types CLAS,INTF --compact
 
 # round-trip self test on a throw-away copy of the repo (never touches the repo)
 node abapgit-files.mjs selftest ../abap-prc [--types CLAS,DDLS] [--verbose] [--keep]
+
+# all commands: --descriptor <file> = installation descriptor of the entry repository
+# (default <repo>/installer/installation-descriptor.json, optional)
+node abapgit-files.mjs serialize changes.json --repo ../abap-prc-demo --descriptor ../abap-prc/installer/installation-descriptor.json
 ```
 
 `serialize` prints what it did per object (`created` / `updated` / `unchanged` /
@@ -77,12 +81,18 @@ A bare array or a single object is accepted as well. Rules:
 - `type`, `name`: required. Names are case-insensitive (stored upper case).
 - `package`: required for new objects, ignored (but checked) for existing ones.
   Moving objects between packages is not supported.
+  **For a `DEVC` object, `package` is the parent package** (same as
+  `parentPackage`). If omitted, the parent listed for the package in the
+  installation descriptor is used; otherwise it is an error.
 - A key that is **omitted** keeps the existing value; for a new object the default
   is used. `null` or `""` on a source key deletes that file (e.g.
   `"testclasses": null`).
 - `"delete": true` removes all files of the object.
-- `abapLanguageVersion`: `"cloud"`, `"standard"` or a raw value (`"5"`, `"X"`, ...).
-  Default for new objects: majority of nearby objects (PROG: always standard).
+- `abapLanguageVersion`: `"cloud"`, `"standard"` (aliases `"abapCloud"`,
+  `"standardAbap"`) or a raw value (`"5"`, `"X"`, ...). Normally **omit it**: new
+  objects get the package's language version (next section). Can also be set once
+  at the top level of the input (`{ "abapLanguageVersion": "cloud", "objects": [...] }`).
+  A value that contradicts the package gives a warning.
 - `xml`: merge patch onto the object's XML values (the content of `<asx:values>`
   as JSON, see below). Use it for any field without a dedicated key. Objects
   merge recursively, everything else replaces, `null` removes a field; new
@@ -109,13 +119,91 @@ A bare array or a single object is accepted as well. Rules:
 | DTEL | - | `description`, `domain` or `dataType` + `length` [+ `decimals`], `labels` (`short`, `medium`, `long`, `heading`) | label lengths 10/20/40/55 |
 | DOMA | - | `description`, `dataType`, `length`, `decimals`, `outputLength`, `lowercase`, `values` (`[["ST","Started"], ...]`) | |
 | MSAG | - | `description`, `messages` (`{"001": "Text &1"}`) | |
-| DEVC | - | `description`, `parentPackage` (new) | folder per folder logic |
-| any other | - | `xml`, `files`; `description` for TABL, SRVB, SUSO | nothing - give the full `xml` |
+| DEVC | - | `description`, `package` = `parentPackage` (new; default from the descriptor) | folder per folder logic |
+| TABL | - | `description`, `fields`, `tableCategory`, `deliveryClass`, `dataMaintenance`, `enhancementCategory`, `dataClass`, `authorizationGroup` | see [TABL](#tabl) |
+| SRVB | - | `description`, `serviceDefinition`, `bindingType`, `serviceVersion`, `published` | see [SRVB](#srvb) |
+| any other | - | `xml`, `files`; `description` for SUSO | nothing - give the full `xml` |
 
 `descriptionDe` (CLAS, INTF, DDLS) writes the German description into the XML and the
 `.po` file (only when the repo uses LXE translations with `DE`). When the English
 `description` of a CLAS/INTF/DDLS changes, the `msgid` of its `.po` entry is updated
 as well. For other types the `.po` file is left unchanged (warning).
+
+### ABAP language version
+
+Agents must not guess it: standard ABAP (`X`) in an ABAP Cloud software component
+makes abapGit reject the object. When neither the object nor the top level of the
+input sets `abapLanguageVersion`, a new object gets, in this order:
+
+1. the language version in the package's own `package.devc.xml`, if it has one;
+2. the installation descriptor (`installer/installation-descriptor.json`, or
+   `--descriptor`): `packages[].languageVersion` of the package or of its nearest
+   listed ancestor (`abapCloud` = cloud, anything else = standard). The descriptor
+   lists only packages that differ from their parent, so a sub-package inherits;
+3. the existing objects in the same package folder (majority; a tie is an error);
+4. otherwise the tool stops with an error asking for an explicit value.
+
+The value is applied to every type that stores one: CLAS, INTF, DDLS, DCLS, DDLX,
+SRVD, BDEF, DTEL, DOMA, TABL (`DD02V` and `TABL_EXTRAS`), SRVB. Exception: PROG is
+always standard unless set explicitly (executable programs do not exist in ABAP
+Cloud). Existing objects keep their value unless the JSON sets one. `deserialize`
+emits `abapLanguageVersion` only for objects that differ from what the package
+would give.
+
+### TABL
+
+```json
+{ "type": "TABL", "name": "ZPRB_WFRQ", "package": "ZABAP_PRC_PENDING_WORKFLOW",
+  "description": "Approval request",
+  "fields": [
+    { "name": "client", "key": true, "type": "abap.clnt" },
+    { "name": "request_uuid", "key": true, "type": "sysuuid_x16" },
+    { "name": "note", "type": "abap.char(80)" },
+    { "name": "amount", "type": "abap.curr(15,2)", "reference": "currency" },
+    { "name": "currency", "type": "abap.cuky" },
+    { "name": "last_changed_at", "type": "abp_lastchange_tstmpl" },
+    { "include": "sych_bdl_draft_admin_inc", "group": "%admin" } ] }
+```
+
+- `fields[]`: `name`, `key` (default false), `notNull` (default = `key`), `type`
+  = data element or built-in `abap.<type>[(len[,dec])]`: char, numc, clnt, cuky,
+  unit, lang, dats, tims, int1, int2, int4, int8, dec, curr, quan, raw, string,
+  rawstring, fltp (checked against existing files: char numc clnt cuky unit int1
+  int4 int8 dec curr quan rawstring). `reference` (curr/quan only, required):
+  `"FIELD"` or `"TABLE.FIELD"`. Include: `include`, optional `group`, `name`
+  (default `.INCLUDE`). Order = order in the table.
+- Table: `tableCategory` `transparent` (default) / `structure`; `deliveryClass`
+  (default `A`); `dataClass` (default `APPL0`); `dataMaintenance` `restricted`
+  (default) / `allowed` / `notAllowed` / `display`; `enhancementCategory`
+  `notExtensible` (default) / `characterLike` / `characterLikeOrNumeric` / `any` /
+  `notClassified`; `authorizationGroup` (`TABL_EXTRAS/TDDAT`). Client dependency
+  (`CLIDEP`) follows from a first field of type `clnt`/`MANDT`.
+- Values the system derives are generated where known: `VALEXI`/`SHLPORIGIN` for
+  data elements whose domain in the repo has fixed values (and `ABAP_BOOLEAN`,
+  `DEVCLASS`, `TROBJTYPE`), the text of `SYCH_BDL_DRAFT_ADMIN_INC`. Others (e.g.
+  `LANGDEP`) come from the system - check `git diff` after the first abapGit
+  serialization. When `fields` are changed on an existing table, these values are
+  kept for fields whose type did not change.
+- Fallback: a new table without `fields` needs the complete `xml` (XML as JSON,
+  below).
+
+### SRVB
+
+```json
+{ "type": "SRVB", "name": "ZUI_PRB_WF_APPR_O4", "package": "ZABAP_PRC_PENDING_WORKFLOW",
+  "description": "Approval Requests", "serviceDefinition": "ZUI_PRB_WF_APPR_O4" }
+```
+
+- `bindingType`: `odataV4Ui` (default), `odataV4WebApi`, `odataV2Ui`,
+  `odataV2WebApi` (Web API = `BIND_TYPE_CATEGORY` 1; V2 not checked against
+  real files). `serviceVersion`: default 1 (`0001`). Service name = binding name.
+- `published`: default **true**. abapGit publishes the service group on pull only
+  if `PUBLISHED` is `true` (checked in `ZCL_ABAPGIT_OBJECT_SRVB`, method `publish`);
+  all existing SRVB files in the ABAP-PRC repos have `true`, and the benchmark
+  runs confirmed "SRVB published by the pull". Set `false` only for a binding that
+  must stay unpublished (writes `ALLOWED_ACTION` `PUBLISH`, not checked against a
+  real file).
+- Fallback: a new binding without `serviceDefinition` needs the complete `xml`.
 
 ### XML as JSON
 
@@ -128,7 +216,7 @@ The `xml` key mirrors the abapGit XML below `<asx:values>`:
 | element with unique child tags | object |
 | element with one repeated child tag `T` | `{ "T[]": [ ... ] }` |
 
-Example - a transparent table (generic type, full XML needed for a new object):
+Example - raw form of a transparent table (fallback; normally use `fields`):
 
 ```json
 { "type": "TABL", "name": "ZPRC_EXAMPLE", "package": "ZABAP_PRC_RUN_APP", "xml": {
@@ -157,6 +245,27 @@ checks every object of every type:
    `--full` JSON (exercises the new-object templates).
 5. Creates a new CLAS (with test class and German description) and a new DDLS
    and prints the files.
+6. Language version and new types (`ok` / `FAIL` per check): test packages in the
+   copy with descriptor entries `abapCloud` / `standardAbap`, a `package.devc.xml`
+   with a language version, a package without any information (must fail, then
+   derive from an object in the folder), top-level value and contradiction warning,
+   DEVC parent from the descriptor or error; TABL (client, data element, char,
+   curr + reference, cuky, `ABAP_BOOLEAN`, string, draft include) and SRVB (V4 UI,
+   Web API unpublished) from friendly JSON in a cloud and a standard package, each
+   deserialized without `xml` and re-created byte-identically. `--verbose` prints
+   the generated TABL and SRVB XML.
+
+Covered repos (all `SELFTEST: OK`): abap-prc, abap-prc-demo, abap-prc-test,
+abap-prc-tools, abap-dev-benchmark.
+
+## Lint
+
+`SAPLint` (ARC-1) checks one source at a time, so references to other objects of
+the change (table in a view, view in a BDEF, class in a BDEF) show up as "not
+found". Treat those as expected, check the rest per file, and do the cross-object
+check on the whole package folder together: abaplint CLI with an `abaplint.json`
+whose `files` covers the package folder (`/src/<package folder>/**/*.*`), or simply
+the activation after the installer pull, which is the real check.
 
 A file counts as identical if it is byte-identical, or if the working-tree file
 is CRLF and the result is the same content in LF (git stores LF).
@@ -171,8 +280,8 @@ is CRLF and the result is the same content in LF (git stores LF).
   the system.
 - `.po` files are not generated except the description entry of CLAS/INTF/DDLS;
   annotation texts, text symbols etc. come from the system after translation.
-- TABL, SRVB, SICF, WAPA, FUGR, ... are handled generically (round trip exact,
-  but new objects need the full `xml`).
+- SICF, WAPA, FUGR, ... are handled generically (round trip exact, but new
+  objects need the full `xml`).
 - Function groups, class method descriptions (`DESCRIPTIONS`), class text pools
   and exception-class texts (`SOTR`) have no friendly keys - use `xml`.
 - Labels of DTEL, `SOURCE_TYPE` of DDLS, BDEF `LINKS` etc. are derived the way the

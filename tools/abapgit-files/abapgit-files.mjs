@@ -183,6 +183,12 @@ const ORDER = {
   'DOMA:DD01V': ['DOMNAME', 'DDLANGUAGE', 'DATATYPE', 'LENG', 'OUTPUTLEN', 'DECIMALS', 'LOWERCASE', 'SIGNFLAG', 'VALEXI', 'ENTITYTAB', 'CONVEXIT', 'DDTEXT', 'DOMMASTER', 'ABAP_LANGUAGE_VERSION'],
   'TABL:': ['DD02V', 'DD09L', 'DD03P_TABLE', 'DD05M_TABLE', 'DD08V_TABLE', 'TABL_EXTRAS', 'I18N_LANGS', 'DD02_TEXTS'],
   'TABL:DD02V': ['TABNAME', 'DDLANGUAGE', 'TABCLASS', 'CLIDEP', 'LANGDEP', 'DDTEXT', 'MASTERLANG', 'MAINFLAG', 'CONTFLAG', 'EXCLASS', 'ABAP_LANGUAGE_VERSION'],
+  'TABL:DD09L': ['TABNAME', 'AS4LOCAL', 'TABKAT', 'TABART', 'BUFALLOW'],
+  'TABL:DD03P': ['FIELDNAME', 'KEYFLAG', 'ROLLNAME', 'ADMINFIELD', 'INTTYPE', 'INTLEN', 'REFTABLE', 'PRECFIELD', 'REFFIELD', 'CONROUT', 'NOTNULL', 'DOMNAME', 'DATATYPE', 'LENG', 'DECIMALS', 'VALEXI', 'MASK', 'DDTEXT', 'SHLPORIGIN', 'COMPTYPE', 'GROUPNAME'],
+  'TABL:TABL_EXTRAS': ['TDDAT', 'ABAP_LANGUAGE_VERSION'],
+  'SRVB:SRVB': ['METADATA', 'CONTENT', 'CONTRACT', 'RELEASE_SUPPORTED', 'PUBLISHED', 'BINDING_CREATED', 'ALLOWED_ACTION'],
+  'SRVB:SRVB/METADATA': ['NAME', 'TYPE', 'DESCRIPTION', 'ABAP_LANGU_VERSION'],
+  'SRVB:SRVB/CONTENT': ['BIND_TYPE_IMPL', 'BIND_TYPE', 'BIND_TYPE_CATEGORY', 'BIND_TYPE_VERSION', 'SERVICES'],
   'MSAG:': ['T100A', 'T100', 'LONGTEXTS', 'T100_TEXTS', 'T100T'],
   'MSAG:T100A': ['ARBGB', 'MASTERLANG', 'STEXT'],
 };
@@ -276,7 +282,32 @@ class Repo {
     this.srcRoot = path.join(this.root, ...this.startingFolder.split('/').filter(Boolean));
     this.rootPackage = opts.rootPackage || null;
     this.cache = new Map();
+    this.loadDescriptor(opts.descriptor);
     this.scan();
+  }
+
+  // installer/installation-descriptor.json (ABAP Installation Kit): packages[] with
+  // name, parent and languageVersion ("abapCloud" / "standardAbap"). Optional.
+  loadDescriptor(file) {
+    this.descriptorPackages = new Map();
+    this.descriptorFile = null;
+    const f = file ? path.resolve(file) : path.join(this.root, 'installer', 'installation-descriptor.json');
+    if (!fs.existsSync(f)) { if (file) fail(`descriptor ${f} not found`); return; }
+    let d;
+    try { d = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')); } catch (e) { fail(`invalid descriptor ${f}: ${e.message}`); }
+    this.descriptorFile = f;
+    for (const p of Array.isArray(d?.packages) ? d.packages : []) {
+      if (p?.name) this.descriptorPackages.set(String(p.name).toUpperCase(), { parent: p.parent ? String(p.parent).toUpperCase() : null, languageVersion: p.languageVersion });
+    }
+  }
+
+  // Parent package: descriptor entry first, else the folder structure.
+  parentPackage(pkg) {
+    const d = this.descriptorPackages.get(pkg);
+    if (d?.parent) return d.parent;
+    const dir = this.pkgDirs.get(pkg);
+    if (!dir || dir === this.srcRoot) return null;
+    return this.dirPkg.get(path.dirname(dir)) || null;
   }
 
   scan() {
@@ -338,23 +369,46 @@ class Repo {
     this.cache.set(f, { stamp, x });
     return x;
   }
-  // ABAP language version used by nearby objects: 'cloud' | 'standard'.
-  // Votes over the same package first, then over the subtree of each parent package.
-  siblingLanguageVersion(dir, excludeKey) {
-    for (let d = dir, first = true; d && d.startsWith(this.srcRoot); d = path.dirname(d), first = false) {
-      let cloud = 0; let standard = 0;
-      for (const [k, o] of this.objects) {
-        if (k === excludeKey || !HANDLERS[o.type]?.lvOf) continue;
-        if (first ? o.dir !== d : !(o.dir === d || o.dir.startsWith(d + path.sep))) continue;
-        let x;
-        try { x = this.values(o); } catch { continue; }
-        if (!x) continue;
-        if (HANDLERS[o.type].lvOf(x.values) === '5') cloud++; else standard++;
-      }
-      if (cloud || standard) return cloud >= standard ? 'cloud' : 'standard';
-      if (d === this.srcRoot) break;
+  // ABAP language version for new objects in the package folder `dir`:
+  // { lv: 'cloud' | 'standard', source } - deterministic, never a silent default:
+  //   a) the package's own package.devc.xml, if it carries a language version
+  //   b) installer/installation-descriptor.json: the package or its nearest listed
+  //      ancestor (the descriptor lists only packages that differ from their parent)
+  //   c) existing objects in the same package folder (majority; a tie is an error)
+  //   d) otherwise: UserError asking for an explicit "abapLanguageVersion"
+  languageVersionFor(dir, excludeKey) {
+    const pkg = this.dirPkg.get(dir);
+    const devc = pkg && this.get('DEVC', pkg);
+    if (devc) {
+      let raw;
+      try { const d = this.values(devc)?.values?.DEVC; raw = d?.ABAP_LANGU_VERSION ?? d?.ABAP_LANGUAGE_VERSION; } catch { /* unreadable: ignore */ }
+      if (raw) return { lv: raw === '5' ? 'cloud' : 'standard', source: `package.devc.xml of ${pkg}` };
     }
-    return 'cloud';
+    const seen = new Set();
+    for (let p = pkg; p && !seen.has(p); p = this.parentPackage(p)) {
+      seen.add(p);
+      const d = this.descriptorPackages.get(p);
+      if (d?.languageVersion) {
+        return { lv: d.languageVersion === 'abapCloud' ? 'cloud' : 'standard', source: `installation descriptor, package ${p}${p === pkg ? '' : ` (parent of ${pkg})`}` };
+      }
+    }
+    let cloud = 0; let standard = 0;
+    for (const [k, o] of this.objects) {
+      if (k === excludeKey || o.dir !== dir || !HANDLERS[o.type]?.lvOf) continue;
+      let x;
+      try { x = this.values(o); } catch { continue; }
+      if (!x) continue;
+      if (HANDLERS[o.type].lvOf(x.values) === '5') cloud++; else standard++;
+    }
+    if (cloud !== standard) return { lv: cloud > standard ? 'cloud' : 'standard', source: `objects in package ${pkg} (${cloud} ABAP Cloud, ${standard} standard)` };
+    fail(`cannot determine the ABAP language version for package ${pkg}: ${cloud
+      ? `its objects are split ${cloud}:${standard} between ABAP Cloud and standard ABAP`
+      : 'package.devc.xml has none, the installation descriptor does not list the package or a parent, and the package folder has no objects with a language version'}. `
+      + 'Set "abapLanguageVersion": "cloud" or "standard" (per object or once at the top level of the input).');
+  }
+  // Same, but null instead of an error.
+  tryLanguageVersionFor(dir, excludeKey) {
+    try { return this.languageVersionFor(dir, excludeKey); } catch (e) { if (e instanceof UserError) return null; throw e; }
   }
 }
 
@@ -393,11 +447,21 @@ function ddlsSourceType(src) {
   return 'W';
 }
 
+// "cloud" / "standard" (aliases: descriptor wording "abapCloud" / "standardAbap")
+// or a raw value; returns the type-specific XML value.
 function lvValue(lv, cloudVal, standardVal) {
   if (lv === undefined || lv === null) return undefined;
-  if (lv === 'cloud') return cloudVal;
-  if (lv === 'standard') return standardVal;
+  const k = lvKind(lv);
+  if (k === 'cloud' && String(lv) !== '5') return cloudVal;
+  if (k === 'standard' && String(lv) !== 'X') return standardVal;
   return String(lv) === '' ? undefined : String(lv);
+}
+// Normalised kind of a JSON or raw value: 'cloud' | 'standard' | null (other raw value).
+function lvKind(lv) {
+  const s = String(lv ?? '');
+  if (['cloud', 'abapCloud', '5'].includes(s)) return 'cloud';
+  if (['standard', 'standardAbap', 'X'].includes(s)) return 'standard';
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -813,12 +877,330 @@ const HANDLERS = {
       }
     },
   },
+
+  // TABL: transparent table or structure, see tablBuild / README.
+  TABL: {
+    sources: {},
+    lvOf: (v) => v.DD02V?.ABAP_LANGUAGE_VERSION,
+    build: tablBuild,
+    extract: tablExtract,
+  },
+
+  // SRVB: OData service binding, see srvbBuild / README.
+  SRVB: {
+    sources: {},
+    lvOf: (v) => v.SRVB?.METADATA?.ABAP_LANGU_VERSION,
+    build: srvbBuild,
+    extract: srvbExtract,
+  },
 };
+
+// New object of a type with friendly keys, but given only as raw "xml" (fallback).
+function rawXmlNew(type, o, c, need, descrPath) {
+  if (o.xml === undefined) fail(`${type} ${c.name}: ${need} (or a complete "xml") is required for a new object`);
+  if (!isObj(o.xml)) fail(`${type} ${c.name}: "xml" must be an object`);
+  const v = mergePatch(type, '', {}, o.xml);
+  if (o.description !== undefined) {
+    let node = v;
+    for (const k of descrPath.slice(0, -1)) node = isObj(node[k]) ? node[k] : fail(`${type} ${c.name}: cannot set description, <${k}> missing in "xml"`);
+    put(type, descrPath.slice(0, -1).join('/'), node, descrPath.at(-1), o.description);
+  }
+  return v;
+}
+const pad6 = (n) => String(n).padStart(6, '0');
+const asList = (block, tag) => (!block ? [] : block[tag] ? [block[tag]] : block[`${tag}[]`] || []);
+const toBlock = (tag, list) => (list.length === 1 ? { [tag]: list[0] } : { [`${tag}[]`]: list });
+
+// --- TABL -------------------------------------------------------------------
+// Built-in types (ABAP CDS / ADT notation abap.<type>[(len[,dec])]) -> DD03P.
+// INTLEN: character-like types 2 bytes per character, packed (len/2)+1.
+// Verified against existing .tabl.xml files: CHAR NUMC CLNT CUKY UNIT INT1 INT4
+// INT8 DEC CURR QUAN RSTR; the others follow the same DDIC rules.
+const TABL_BUILTIN = {
+  CHAR: { it: 'C', len: true }, NUMC: { it: 'N', len: true }, UNIT: { it: 'C', len: true },
+  CLNT: { it: 'C', fixed: 3 }, CUKY: { it: 'C', fixed: 5 }, LANG: { it: 'C', fixed: 1 },
+  DATS: { it: 'D', fixed: 8 }, TIMS: { it: 'T', fixed: 6 },
+  INT1: { it: 'b', il: 1, fixed: 3 }, INT2: { it: 's', il: 2, fixed: 5 }, INT4: { it: 'X', il: 4, fixed: 10 }, INT8: { it: '8', il: 8, fixed: 19 },
+  DEC: { it: 'P', len: true, dec: true }, CURR: { it: 'P', len: true, dec: true, ref: true }, QUAN: { it: 'P', len: true, dec: true, ref: true },
+  RAW: { it: 'X', len: true }, STRG: { it: 'g', il: 8 }, RSTR: { it: 'y', il: 8 }, FLTP: { it: 'F', il: 8, fixed: 16, fixedDec: 16 },
+};
+const TABL_TYPE_ALIAS = { string: 'STRG', rawstring: 'RSTR' };
+const TABL_TYPE_NAME = { STRG: 'string', RSTR: 'rawstring' };
+const intLen = (b, len) => b.il ?? (b.it === 'P' ? Math.floor(len / 2) + 1 : b.it === 'X' ? len : 2 * len);
+// Texts the system copies into DD03P for well-known includes.
+const KNOWN_INCLUDE_TEXT = { SYCH_BDL_DRAFT_ADMIN_INC: 'Standard Include for Draft Administration (BDL Syntax Check)' };
+// Fixed values / search help origin the system stores for well-known SAP data elements.
+const KNOWN_DTEL_EXTRAS = { ABAP_BOOLEAN: { VALEXI: 'X', SHLPORIGIN: 'F' }, DEVCLASS: { SHLPORIGIN: 'D' }, TROBJTYPE: { SHLPORIGIN: 'D' } };
+const TABL_CATEGORY = { transparent: 'TRANSP', structure: 'INTTAB' };
+const TABL_MAINT = { restricted: null, allowed: 'X', notAllowed: 'N', display: 'D' };
+const TABL_EXCLASS = { notClassified: '0', notExtensible: '1', characterLike: '2', characterLikeOrNumeric: '3', any: '4' };
+const mapIn = (map, v, what, c) => {
+  if (v === null || v === '') return null;
+  if (Object.hasOwn(map, v)) return map[v];
+  if (Object.values(map).includes(String(v))) return String(v);
+  return fail(`${c.type} ${c.name}: unknown ${what} "${v}" (${Object.keys(map).join(', ')} or the raw value)`);
+};
+const mapOut = (map, raw) => Object.keys(map).find((k) => map[k] === raw) ?? raw;
+
+// VALEXI / SHLPORIGIN as the system derives them from the data element.
+function dtelExtras(rollname, repo) {
+  if (KNOWN_DTEL_EXTRAS[rollname]) return KNOWN_DTEL_EXTRAS[rollname];
+  const dtel = repo?.get('DTEL', rollname);
+  const d = dtel && repo.values(dtel)?.values?.DD04V;
+  if (!d) return {};
+  const doma = d.DOMNAME && repo.get('DOMA', d.DOMNAME);
+  if (doma && repo.values(doma)?.values?.DD01V?.VALEXI === 'X') return { VALEXI: 'X', SHLPORIGIN: 'F' };
+  if (d.SHLPNAME) return { SHLPORIGIN: 'D' };
+  return {};
+}
+
+function tablField(f, table, c) {
+  if (!isObj(f)) fail(`TABL ${c.name}: each entry of "fields" must be an object`);
+  const known = ['name', 'key', 'notNull', 'type', 'reference', 'include', 'group', 'description'];
+  for (const k of Object.keys(f)) if (!known.includes(k)) fail(`TABL ${c.name}: unknown field key "${k}" (${known.join(', ')})`);
+  const e = {};
+  const set = (k, v) => { if (v !== undefined && v !== null) e[k] = v; };
+  if (f.include) {
+    const inc = String(f.include).toUpperCase();
+    set('FIELDNAME', f.name ? String(f.name).toUpperCase() : '.INCLUDE');
+    set('KEYFLAG', f.key ? 'X' : undefined);
+    set('ADMINFIELD', '0');
+    set('PRECFIELD', inc);
+    set('MASK', '      S');
+    set('DDTEXT', f.description ?? KNOWN_INCLUDE_TEXT[inc]);
+    set('COMPTYPE', 'S');
+    set('GROUPNAME', f.group ? String(f.group).toUpperCase() : undefined);
+    return sortKeys('TABL', 'DD03P', e);
+  }
+  const name = String(f.name || fail(`TABL ${c.name}: field without "name"`)).toUpperCase();
+  const type = String(f.type || fail(`TABL ${c.name}: field ${name} without "type" (data element or abap.<type>(<len>))`));
+  const notNull = f.notNull ?? !!f.key;
+  const m = /^abap\.(\w+)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$/i.exec(type);
+  set('FIELDNAME', name);
+  set('KEYFLAG', f.key ? 'X' : undefined);
+  if (!m) {
+    if (!/^[\w/]+$/.test(type)) fail(`TABL ${c.name}: field ${name}: invalid type "${type}"`);
+    if (f.reference) fail(`TABL ${c.name}: field ${name}: "reference" only for built-in CURR/QUAN types (a data element brings its own)`);
+    const rollname = type.toUpperCase();
+    set('ROLLNAME', rollname);
+    set('ADMINFIELD', '0');
+    set('NOTNULL', notNull ? 'X' : undefined);
+    Object.assign(e, dtelExtras(rollname, c.repo));
+    set('COMPTYPE', 'E');
+    return sortKeys('TABL', 'DD03P', e);
+  }
+  const dt = TABL_TYPE_ALIAS[m[1].toLowerCase()] || m[1].toUpperCase();
+  const b = TABL_BUILTIN[dt] || fail(`TABL ${c.name}: field ${name}: built-in type abap.${m[1]} not supported (${Object.keys(TABL_BUILTIN).map((t) => TABL_TYPE_NAME[t] || t.toLowerCase()).join(', ')}) - use a data element or "xml"`);
+  let len = m[2] !== undefined ? Number(m[2]) : undefined;
+  const dec = m[3] !== undefined ? Number(m[3]) : (b.fixedDec ?? 0);
+  if (b.fixed !== undefined) { if (len !== undefined && len !== b.fixed) fail(`TABL ${c.name}: field ${name}: abap.${m[1]} has the fixed length ${b.fixed}`); len = b.fixed; }
+  if (b.len && !len) fail(`TABL ${c.name}: field ${name}: abap.${m[1]} needs a length, e.g. abap.${m[1].toLowerCase()}(10)`);
+  if (m[3] !== undefined && !b.dec) fail(`TABL ${c.name}: field ${name}: abap.${m[1]} has no decimals`);
+  let reftable; let reffield;
+  if (b.ref) {
+    const r = String(f.reference || fail(`TABL ${c.name}: field ${name}: abap.${m[1]} needs "reference" (currency/unit field, "FIELD" or "TABLE.FIELD")`)).toUpperCase().split(/[.-]/);
+    [reftable, reffield] = r.length > 1 ? r : [table, r[0]];
+  } else if (f.reference) fail(`TABL ${c.name}: field ${name}: "reference" only for abap.curr / abap.quan`);
+  set('ADMINFIELD', '0');
+  set('INTTYPE', b.it);
+  set('INTLEN', pad6(intLen(b, len)));
+  set('REFTABLE', reftable);
+  set('REFFIELD', reffield);
+  set('NOTNULL', notNull ? 'X' : undefined);
+  set('DATATYPE', dt);
+  set('LENG', len !== undefined ? pad6(len) : undefined);
+  set('DECIMALS', dec ? pad6(dec) : undefined);
+  set('MASK', `  ${dt}`);
+  return sortKeys('TABL', 'DD03P', e);
+}
+// DD03P -> friendly field, or null if the entry has values the friendly form cannot express.
+function tablFieldOut(e, table) {
+  const f = {};
+  if (e.COMPTYPE === 'S' && e.PRECFIELD) {
+    if (e.FIELDNAME !== '.INCLUDE') f.name = e.FIELDNAME;
+    f.include = e.PRECFIELD;
+    if (e.GROUPNAME) f.group = e.GROUPNAME;
+    if (e.KEYFLAG === 'X') f.key = true;
+    if (e.DDTEXT !== undefined && e.DDTEXT !== KNOWN_INCLUDE_TEXT[e.PRECFIELD]) f.description = e.DDTEXT;
+    return f;
+  }
+  f.name = e.FIELDNAME;
+  if (e.KEYFLAG === 'X') f.key = true;
+  if (e.ROLLNAME) f.type = e.ROLLNAME;
+  else if (TABL_BUILTIN[e.DATATYPE]) {
+    const b = TABL_BUILTIN[e.DATATYPE];
+    const t = TABL_TYPE_NAME[e.DATATYPE] || e.DATATYPE.toLowerCase();
+    const len = Number(e.LENG); const dec = Number(e.DECIMALS || 0);
+    f.type = b.len ? `abap.${t}(${len}${b.dec && dec ? `,${dec}` : ''})` : `abap.${t}`;
+    if (e.REFFIELD) f.reference = e.REFTABLE && e.REFTABLE !== table ? `${e.REFTABLE}.${e.REFFIELD}` : e.REFFIELD;
+  } else return null;
+  if ((e.NOTNULL === 'X') !== !!f.key) f.notNull = e.NOTNULL === 'X';
+  return f;
+}
+// Generated DD03P list; on an existing table the values the system derives
+// (VALEXI, SHLPORIGIN, DDTEXT) are kept for fields whose type did not change.
+function tablFields(fields, old, c) {
+  if (!Array.isArray(fields) || !fields.length) fail(`TABL ${c.name}: "fields" must be a non-empty array`);
+  const gen = fields.map((f) => tablField(f, c.name, c));
+  const names = gen.map((e) => e.FIELDNAME).filter((n) => n !== '.INCLUDE');
+  if (new Set(names).size !== names.length) fail(`TABL ${c.name}: duplicate field names in "fields"`);
+  const SYS = ['VALEXI', 'SHLPORIGIN', 'DDTEXT'];
+  return gen.map((g) => {
+    const o = old.find((x) => x.FIELDNAME === g.FIELDNAME && x.PRECFIELD === g.PRECFIELD);
+    if (!o || o.ROLLNAME !== g.ROLLNAME || o.DATATYPE !== g.DATATYPE) return g;
+    const e = clone(o);
+    for (const k of new Set([...Object.keys(o), ...Object.keys(g)])) {
+      if (SYS.includes(k) && k in o) continue;
+      put('TABL', 'DD03P', e, k, g[k] ?? null);
+    }
+    return e;
+  });
+}
+const tablClientDependent = (list) => list[0]?.DATATYPE === 'CLNT' || list[0]?.ROLLNAME === 'MANDT';
+
+// "description", "tableCategory" (transparent | structure), "deliveryClass" (A, C, L, ...), "dataClass" (APPL0 ...),
+// "dataMaintenance" (restricted | allowed | notAllowed | display), "enhancementCategory"
+// (notExtensible | ... | raw 0-4), "authorizationGroup", "fields": [ { "name", "key",
+// "notNull", "type": "DATA_ELEMENT" | "abap.char(80)", "reference" } | { "include", "group" } ]
+function tablBuild(v, o, c) {
+  const isNew = !v;
+  if (isNew && o.fields === undefined) return rawXmlNew('TABL', o, c, '"fields"', ['DD02V', 'DDTEXT']);
+  if (isNew) {
+    needDescription(o, c);
+    const cat = mapIn(TABL_CATEGORY, o.tableCategory ?? 'transparent', 'tableCategory', c);
+    const lv = lvValue(c.lv, '5', undefined);
+    v = { DD02V: { TABNAME: c.name, DDLANGUAGE: c.lang1, TABCLASS: cat } };
+    if (cat === 'TRANSP') v.DD09L = { TABNAME: c.name, AS4LOCAL: 'A', TABKAT: '0', TABART: 'APPL0', BUFALLOW: 'N' };
+    v.DD03P_TABLE = {};
+    put('TABL', 'DD02V', v.DD02V, 'MASTERLANG', c.lang1);
+    if (cat === 'TRANSP') put('TABL', 'DD02V', v.DD02V, 'CONTFLAG', 'A');
+    else if (o.deliveryClass) fail(`TABL ${c.name}: a structure has no "deliveryClass"`);
+    put('TABL', 'DD02V', v.DD02V, 'EXCLASS', '1');
+    put('TABL', 'DD02V', v.DD02V, 'ABAP_LANGUAGE_VERSION', lv);
+    if (lv) v.TABL_EXTRAS = { ABAP_LANGUAGE_VERSION: lv };
+  } else v = clone(v);
+  const h = v.DD02V || fail(`TABL ${c.name}: <DD02V> missing in XML`);
+  const P = (k, x) => put('TABL', 'DD02V', h, k, x);
+  const extra = (k, x) => {
+    const ex = v.TABL_EXTRAS || {};
+    put('TABL', 'TABL_EXTRAS', ex, k, x);
+    if (Object.keys(ex).length) v.TABL_EXTRAS = ex; else delete v.TABL_EXTRAS;
+  };
+  if (o.description !== undefined) P('DDTEXT', o.description);
+  if (o.deliveryClass !== undefined) P('CONTFLAG', o.deliveryClass ? String(o.deliveryClass).toUpperCase() : null);
+  if (o.dataMaintenance !== undefined) P('MAINFLAG', mapIn(TABL_MAINT, o.dataMaintenance, 'dataMaintenance', c));
+  if (o.enhancementCategory !== undefined) P('EXCLASS', mapIn(TABL_EXCLASS, o.enhancementCategory, 'enhancementCategory', c));
+  if (o.dataClass !== undefined) {
+    if (!v.DD09L) fail(`TABL ${c.name}: "dataClass" only for transparent tables`);
+    put('TABL', 'DD09L', v.DD09L, 'TABART', String(o.dataClass || 'APPL0').toUpperCase());
+  }
+  if (o.authorizationGroup !== undefined) extra('TDDAT', o.authorizationGroup ? { TABNAME: c.name, CCLASS: String(o.authorizationGroup).toUpperCase() } : null);
+  if (o.fields !== undefined) {
+    const list = tablFields(o.fields, asList(v.DD03P_TABLE, 'DD03P'), c);
+    v.DD03P_TABLE = toBlock('DD03P', list);
+    if (h.TABCLASS === 'TRANSP') P('CLIDEP', tablClientDependent(list) ? 'X' : null);
+  }
+  if (o.abapLanguageVersion !== undefined && !isNew) {
+    const lv = lvValue(o.abapLanguageVersion, '5', null);
+    P('ABAP_LANGUAGE_VERSION', lv);
+    extra('ABAP_LANGUAGE_VERSION', lv);
+  }
+  return sortKeys('TABL', '', v);
+}
+function tablExtract(v, out, c) {
+  const h = v.DD02V || {};
+  out.description = h.DDTEXT;
+  if (h.TABCLASS === 'INTTAB') out.tableCategory = 'structure';
+  if (h.TABCLASS === 'TRANSP' && h.CONTFLAG && h.CONTFLAG !== 'A') out.deliveryClass = h.CONTFLAG;
+  if (h.MAINFLAG) out.dataMaintenance = mapOut(TABL_MAINT, h.MAINFLAG);
+  if (h.EXCLASS && h.EXCLASS !== '1') out.enhancementCategory = mapOut(TABL_EXCLASS, h.EXCLASS);
+  if (v.DD09L?.TABART && v.DD09L.TABART !== 'APPL0') out.dataClass = v.DD09L.TABART;
+  const tddat = v.TABL_EXTRAS?.TDDAT;
+  if (isObj(tddat) && tddat.CCLASS && Object.keys(tddat).join() === 'TABNAME,CCLASS') out.authorizationGroup = tddat.CCLASS;
+  const list = asList(v.DD03P_TABLE, 'DD03P');
+  const fields = list.map((e) => tablFieldOut(e, h.TABNAME));
+  if (!list.length || fields.includes(null)) return;
+  // only if the fields regenerate exactly (else they stay in "xml")
+  try {
+    if (deepEqual(fields.map((f) => tablField(f, h.TABNAME, { type: 'TABL', name: h.TABNAME, repo: c?.repo })), list)) out.fields = fields;
+  } catch (e) { if (!(e instanceof UserError)) throw e; }
+}
+
+// --- SRVB -------------------------------------------------------------------
+// BIND_TYPE_CATEGORY (domain SRVB_BND_CATEGORY): 0 = UI (initial, not written), 1 = Web API (A2X).
+const SRVB_BINDING = {
+  odataV4Ui: ['ODATA', undefined, 'V4'], odataV4WebApi: ['ODATA', '1', 'V4'],
+  odataV2Ui: ['ODATA', undefined, 'V2'], odataV2WebApi: ['ODATA', '1', 'V2'],
+};
+const srvdRef = (srvd) => ({ URI: `/sap/bc/adt/ddic/srvd/sources/${encodeURIComponent(srvd.toLowerCase())}`, TYPE: 'SRVD/SRV', NAME: srvd });
+
+// "description", "serviceDefinition", "bindingType" (odataV4Ui default | odataV4WebApi |
+// odataV2Ui | odataV2WebApi), "serviceVersion" (default 1 -> 0001), "published" (default true:
+// abapGit publishes the service on pull only if PUBLISHED is true).
+function srvbBuild(v, o, c) {
+  const isNew = !v;
+  if (isNew && o.serviceDefinition === undefined) return rawXmlNew('SRVB', o, c, '"serviceDefinition"', ['SRVB', 'METADATA', 'DESCRIPTION']);
+  const bt = o.bindingType === undefined ? undefined : (SRVB_BINDING[o.bindingType] || fail(`SRVB ${c.name}: unknown bindingType "${o.bindingType}" (${Object.keys(SRVB_BINDING).join(', ')})`));
+  if (isNew) {
+    const [type, cat, ver] = bt || SRVB_BINDING.odataV4Ui;
+    const published = o.published ?? true;
+    v = { SRVB: Object.fromEntries(Object.entries({
+      METADATA: Object.fromEntries(Object.entries({ NAME: c.name, TYPE: 'SRVB/SVB', DESCRIPTION: needDescription(o, c), ABAP_LANGU_VERSION: lvValue(c.lv, '5', undefined) }).filter(([, x]) => x !== undefined)),
+      CONTENT: Object.fromEntries(Object.entries({
+        BIND_TYPE_IMPL: { NAME: c.name }, BIND_TYPE: type, BIND_TYPE_CATEGORY: cat, BIND_TYPE_VERSION: ver,
+        SERVICES: [{ SERVICE_NAME: c.name, SERVICE_CONTENT: [{
+          SERVICE_VERSION: String(o.serviceVersion ?? 1).padStart(4, '0'), RELEASE_STATE: 'NOT_RELEASED',
+          SRVD_REF: srvdRef(String(o.serviceDefinition).toUpperCase()), BIND_TYPE_DATA: { CONTENT: { ENCODING: 'base64' } } }] }],
+      }).filter(([, x]) => x !== undefined)),
+      CONTRACT: 'C1', RELEASE_SUPPORTED: 'true', PUBLISHED: published ? 'true' : undefined, BINDING_CREATED: 'true',
+      ALLOWED_ACTION: published ? 'UNPUBLISH' : 'PUBLISH',
+    }).filter(([, x]) => x !== undefined)) };
+    return v;
+  }
+  v = clone(v);
+  const s = v.SRVB || fail(`SRVB ${c.name}: <SRVB> missing in XML`);
+  const md = s.METADATA || fail(`SRVB ${c.name}: <METADATA> missing in XML`);
+  if (o.description !== undefined) put('SRVB', 'SRVB/METADATA', md, 'DESCRIPTION', o.description);
+  if (o.abapLanguageVersion !== undefined) put('SRVB', 'SRVB/METADATA', md, 'ABAP_LANGU_VERSION', lvValue(o.abapLanguageVersion, '5', null));
+  if (bt) {
+    const ct = s.CONTENT || (s.CONTENT = {});
+    put('SRVB', 'SRVB/CONTENT', ct, 'BIND_TYPE', bt[0]);
+    put('SRVB', 'SRVB/CONTENT', ct, 'BIND_TYPE_CATEGORY', bt[1] ?? null);
+    put('SRVB', 'SRVB/CONTENT', ct, 'BIND_TYPE_VERSION', bt[2]);
+  }
+  const items = (Array.isArray(s.CONTENT?.SERVICES) ? s.CONTENT.SERVICES : []).flatMap((x) => (Array.isArray(x.SERVICE_CONTENT) ? x.SERVICE_CONTENT : []));
+  if (o.serviceDefinition !== undefined) {
+    if (!items.length) fail(`SRVB ${c.name}: no service in the XML to set "serviceDefinition" on - give "xml"`);
+    for (const it of items) it.SRVD_REF = srvdRef(String(o.serviceDefinition).toUpperCase());
+  }
+  if (o.serviceVersion !== undefined) {
+    if (items.length !== 1) fail(`SRVB ${c.name}: "serviceVersion" needs exactly one service version in the binding - use "xml"`);
+    items[0].SERVICE_VERSION = String(o.serviceVersion).padStart(4, '0');
+  }
+  if (o.published !== undefined) {
+    put('SRVB', 'SRVB', s, 'PUBLISHED', o.published ? 'true' : null);
+    if ('ALLOWED_ACTION' in s) s.ALLOWED_ACTION = o.published ? 'UNPUBLISH' : 'PUBLISH';
+  }
+  return v;
+}
+function srvbExtract(v, out) {
+  const s = v.SRVB || {};
+  out.description = s.METADATA?.DESCRIPTION;
+  const ct = s.CONTENT || {};
+  const bt = Object.keys(SRVB_BINDING).find((k) => SRVB_BINDING[k][0] === ct.BIND_TYPE && SRVB_BINDING[k][1] === ct.BIND_TYPE_CATEGORY && SRVB_BINDING[k][2] === ct.BIND_TYPE_VERSION);
+  if (bt) out.bindingType = bt;
+  const svc = Array.isArray(ct.SERVICES) && ct.SERVICES.length === 1 ? ct.SERVICES[0] : null;
+  const items = Array.isArray(svc?.SERVICE_CONTENT) ? svc.SERVICE_CONTENT : [];
+  if (items.length === 1 && items[0].SRVD_REF?.NAME) {
+    out.serviceDefinition = items[0].SRVD_REF.NAME;
+    if (items[0].SERVICE_VERSION && items[0].SERVICE_VERSION !== '0001') out.serviceVersion = Number(items[0].SERVICE_VERSION);
+  }
+  if (s.PUBLISHED !== 'true') out.published = false;
+}
 
 // Simple description mapping for types handled generically (XML as JSON).
 const GENERIC_DESCR = {
-  TABL: ['DD02V', 'DDTEXT'],
-  SRVB: ['SRVB', 'METADATA', 'DESCRIPTION'], SUSO: ['TOBJ', 'TOBJT', 'TTEXT'],
+  SUSO: ['TOBJ', 'TOBJT', 'TTEXT'],
 };
 function genericHandler(type) {
   const dp = GENERIC_DESCR[type];
@@ -887,8 +1269,17 @@ function normaliseSource(type, suffix, text) {
 // deserialize: files -> JSON
 // ---------------------------------------------------------------------------
 
+// lv: 'cloud' | 'standard' | raw value, or a function that is called (once) only when a
+// handler needs the language version (new objects) - so that a missing language
+// version is an error only where it matters.
 function contextFor(repo, type, name, dir, lv) {
-  return { type, name, lang1: repo.lang1, lang2: repo.lang2, lv, dir };
+  const c = { type, name, lang1: repo.lang1, lang2: repo.lang2, dir, repo };
+  if (typeof lv !== 'function') c.lv = lv;
+  else {
+    let val; let done = false;
+    Object.defineProperty(c, 'lv', { enumerable: true, get() { if (!done) { val = lv(); done = true; } return val; } });
+  }
+  return c;
 }
 
 function deserializeObject(repo, o, { full = false } = {}) {
@@ -899,7 +1290,12 @@ function deserializeObject(repo, o, { full = false } = {}) {
   }
   const x = repo.values(o);
   const friendly = {};
-  if (x) h.extract(x.values, friendly);
+  // Template context: the object's own language version. If the derivation for new
+  // objects in this package would give a different one, emit it explicitly.
+  const raw = x && h.lvOf ? h.lvOf(x.values) : undefined;
+  const own = !x || !h.lvOf ? undefined : raw === '5' ? 'cloud' : [undefined, '', 'X'].includes(raw) ? 'standard' : raw;
+  if (x) h.extract(x.values, friendly, contextFor(repo, o.type, o.name, o.dir, own));
+  if (own && o.type !== 'PROG' && repo.tryLanguageVersionFor(o.dir, `${o.type}:${o.name}`)?.lv !== own) friendly.abapLanguageVersion = own;
   const used = new Set(['xml']);
   const srcs = {};
   for (const [key, suffix] of Object.entries(h.sources)) {
@@ -908,8 +1304,7 @@ function deserializeObject(repo, o, { full = false } = {}) {
   }
   if (x) {
     // Compare with the template the tool would generate for a new object.
-    const lv = repo.siblingLanguageVersion(o.dir, `${o.type}:${o.name}`);
-    const ctx = contextFor(repo, o.type, o.name, o.dir, lv);
+    const ctx = contextFor(repo, o.type, o.name, o.dir, own);
     Object.assign(out, friendly);
     let patch;
     if (h.generic) patch = clone(x.values);
@@ -985,9 +1380,11 @@ function deleteFile(file, dryRun, log) {
 
 const KNOWN_KEYS = new Set(['type', 'name', 'package', 'description', 'descriptionDe', 'abapLanguageVersion', 'xml', 'xmlHeader',
   'files', 'po', 'baseinfo', 'delete', 'texts', 'sourceType', 'parentPackage', 'programType',
-  'labels', 'domain', 'dataType', 'length', 'decimals', 'outputLength', 'lowercase', 'values', 'messages']);
+  'labels', 'domain', 'dataType', 'length', 'decimals', 'outputLength', 'lowercase', 'values', 'messages',
+  'fields', 'tableCategory', 'deliveryClass', 'dataMaintenance', 'enhancementCategory', 'dataClass', 'authorizationGroup',
+  'serviceDefinition', 'bindingType', 'serviceVersion', 'published']);
 
-function serializeObject(repo, o, { dryRun = false } = {}) {
+function serializeObject(repo, o, { dryRun = false, abapLanguageVersion: defaultLv } = {}) {
   if (!isObj(o)) fail('each object must be a JSON object');
   const type = String(o.type || fail('object without "type"')).toUpperCase();
   const name = String(o.name || fail('object without "name"')).toUpperCase();
@@ -1011,7 +1408,14 @@ function serializeObject(repo, o, { dryRun = false } = {}) {
     if (existing) dir = existing.dir;
     else if (name === repo.rootPackage) dir = repo.srcRoot;
     else {
-      const parent = String(o.parentPackage || o.package || fail(`DEVC ${name}: "parentPackage" is required for a new package`)).toUpperCase();
+      // For DEVC, "package" (or "parentPackage") is the PARENT package. Default: the
+      // parent listed in the installation descriptor.
+      if (o.parentPackage && o.package && String(o.parentPackage).toUpperCase() !== String(o.package).toUpperCase()) {
+        fail(`DEVC ${name}: "package" and "parentPackage" differ - for a DEVC object both mean the parent package; give one`);
+      }
+      const fromDescr = repo.descriptorPackages.get(name)?.parent;
+      const parent = String(o.parentPackage || o.package || fromDescr || fail(`DEVC ${name}: the parent package is required for a new package - give "package" (for DEVC objects "package" means the parent package) or list the package with its parent in installer/installation-descriptor.json`)).toUpperCase();
+      if (fromDescr && fromDescr !== parent) res.warnings.push(`parent package ${parent} differs from the installation descriptor (${fromDescr})`);
       const pdir = repo.pkgDirs.get(parent) || fail(`DEVC ${name}: parent package ${parent} not found in repo`);
       dir = path.join(pdir, repo.folderFor(name, parent));
     }
@@ -1030,8 +1434,16 @@ function serializeObject(repo, o, { dryRun = false } = {}) {
   const fileOf = (suffix) => existing?.files.get(suffix) || prefix + suffix;
 
   // XML
-  const lv = o.abapLanguageVersion ?? repo.siblingLanguageVersion(dir, `${type}:${name}`);
-  const ctx = contextFor(repo, type, name, dir, lv);
+  // ABAP language version: object > top-level input > derived from the package (lazy,
+  // only evaluated when a new object needs it; see Repo.languageVersionFor).
+  const explicitLv = o.abapLanguageVersion ?? (existing ? undefined : defaultLv);
+  const ctx = contextFor(repo, type, name, dir, explicitLv !== undefined ? explicitLv : () => {
+    try { return repo.languageVersionFor(dir, `${type}:${name}`).lv; } catch (e) { if (e instanceof UserError) fail(`${type} ${name}: ${e.message}`); throw e; }
+  });
+  if (explicitLv !== undefined && h.lvOf && type !== 'PROG' && lvKind(explicitLv)) {
+    const d = repo.tryLanguageVersionFor(dir, `${type}:${name}`);
+    if (d && d.lv !== lvKind(explicitLv)) res.warnings.push(`abapLanguageVersion "${explicitLv}" differs from the package (${d.lv}, from ${d.source})`);
+  }
   const cur = existing ? repo.values(existing) : null;
   if (!cur && h.generic && o.xml === undefined && o.files === undefined) fail(`${type} ${name}: type ${type} is handled generically; a new object needs "xml" and/or "files"`);
   let values = h.build(cur ? cur.values : null, o, ctx);
@@ -1114,8 +1526,9 @@ function serialize(repo, input, opts) {
   // packages first, so objects can be created in them
   const sorted = [...list].sort((a, b) => (String(a.type).toUpperCase() === 'DEVC' ? 0 : 1) - (String(b.type).toUpperCase() === 'DEVC' ? 0 : 1));
   const results = [];
+  const top = !Array.isArray(input) && input.objects ? input.abapLanguageVersion : undefined;
   for (const o of sorted) {
-    results.push(serializeObject(repo, o, opts));
+    results.push(serializeObject(repo, o, { ...opts, abapLanguageVersion: opts.abapLanguageVersion ?? top }));
     if (!opts.dryRun) repo.scan();
   }
   return results;
@@ -1125,12 +1538,16 @@ function serialize(repo, input, opts) {
 // selftest: round trip on a throw-away copy of the repo
 // ---------------------------------------------------------------------------
 
-function copyRepo(root) {
-  const repo = new Repo(root);
+function copyRepo(root, descriptor) {
+  const repo = new Repo(root, { descriptor });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'abapgit-files-'));
   fs.copyFileSync(path.join(repo.root, '.abapgit.xml'), path.join(tmp, '.abapgit.xml'));
   const rel = path.relative(repo.root, repo.srcRoot);
   fs.cpSync(repo.srcRoot, path.join(tmp, rel), { recursive: true });
+  if (repo.descriptorFile) {
+    fs.mkdirSync(path.join(tmp, 'installer'), { recursive: true });
+    fs.copyFileSync(repo.descriptorFile, path.join(tmp, 'installer', 'installation-descriptor.json'));
+  }
   return tmp;
 }
 function snapshot(dir) {
@@ -1154,8 +1571,101 @@ function firstDiff(a, b) {
   return 'binary difference';
 }
 
-function selftest(root, { types, keep = false, verbose = false }) {
-  const tmp = copyRepo(root);
+function selftestNewTypes(tmp, repo, log, verbose) {
+  let failures = 0;
+  const check = (label, ok, detail) => { log(`  ${ok ? 'ok  ' : 'FAIL'} ${label}${detail ? ` - ${detail}` : ''}`); if (!ok) failures++; };
+  const errorOf = (fn) => { try { fn(); return null; } catch (e) { if (e instanceof UserError) return e.message; throw e; } };
+  const xmlOf = (type, name) => { const o = repo.get(type, name); return o ? repo.values(o).values : null; };
+  log('');
+  log('Language version, DEVC parent, TABL/SRVB JSON:');
+  const root = repo.rootPackage;
+  const pk = (s) => (repo.folderLogic === 'FULL' ? `ZAGF_ST_${s}` : `${root}_AGF${s}`);
+  const [C, S, A, N, D] = ['C', 'S', 'A', 'N', 'D'].map(pk);
+  // descriptor: existing entries + test packages C (ABAP Cloud), S (standard), D (parent only)
+  const descrFile = path.join(tmp, 'installer', 'installation-descriptor.json');
+  const descr = fs.existsSync(descrFile) ? JSON.parse(fs.readFileSync(descrFile, 'utf8').replace(/^﻿/, '')) : { schemaVersion: 1 };
+  descr.packages = [...(descr.packages || []),
+    { name: C, parent: root, languageVersion: 'abapCloud' }, { name: S, parent: root, languageVersion: 'standardAbap' }, { name: D, parent: root }];
+  fs.mkdirSync(path.dirname(descrFile), { recursive: true });
+  fs.writeFileSync(descrFile, JSON.stringify(descr, null, 1));
+  repo.loadDescriptor();
+  const run = (objects) => serialize(repo, { objects }, {});
+  run([C, S, A, N].map((p) => ({ type: 'DEVC', name: p, package: root, description: `abapgit-files self test ${p}`, ...(p === A ? { xml: { DEVC: { ABAP_LANGU_VERSION: '5' } } } : {}) })));
+
+  const clas = (name) => ({ type: 'CLAS', name, description: 'self test',
+    source: `CLASS ${name.toLowerCase()} DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\nENDCLASS.\n\nCLASS ${name.toLowerCase()} IMPLEMENTATION.\nENDCLASS.` });
+  const tabl = (name) => ({ type: 'TABL', name, description: 'abapgit-files self test', fields: [
+    { name: 'client', key: true, type: 'abap.clnt' }, { name: 'uuid', key: true, type: 'sysuuid_x16' },
+    { name: 'title', type: 'abap.char(80)' }, { name: 'amount', type: 'abap.curr(15,2)', reference: 'currency' },
+    { name: 'currency', type: 'abap.cuky' }, { name: 'counter', type: 'abap.int4' }, { name: 'is_done', type: 'abap_boolean' },
+    { name: 'note', type: 'abap.string' }, { name: 'changed_at', type: 'abp_lastchange_tstmpl' },
+    { include: 'sych_bdl_draft_admin_inc', group: '%admin' }] });
+  const srvb = (name, extra = {}) => ({ type: 'SRVB', name, description: 'abapgit-files self test', serviceDefinition: 'ZUI_AGF_SELFTEST', ...extra });
+
+  // b) descriptor: ABAP Cloud / standard
+  run([{ ...clas('ZCL_AGF_ST_C'), package: C }, { ...tabl('ZAGF_ST_TC'), package: C }, { ...srvb('ZUI_AGF_ST_C_O4'), package: C },
+    { ...srvb('ZAPI_AGF_ST_C_O4', { bindingType: 'odataV4WebApi', published: false }), package: C }]);
+  check('descriptor abapCloud -> CLAS UNICODE 5', xmlOf('CLAS', 'ZCL_AGF_ST_C')?.VSEOCLASS?.UNICODE === '5');
+  check('descriptor abapCloud -> TABL DD02V + TABL_EXTRAS 5', xmlOf('TABL', 'ZAGF_ST_TC')?.DD02V?.ABAP_LANGUAGE_VERSION === '5' && xmlOf('TABL', 'ZAGF_ST_TC')?.TABL_EXTRAS?.ABAP_LANGUAGE_VERSION === '5');
+  check('descriptor abapCloud -> SRVB METADATA 5', xmlOf('SRVB', 'ZUI_AGF_ST_C_O4')?.SRVB?.METADATA?.ABAP_LANGU_VERSION === '5');
+  run([{ ...clas('ZCL_AGF_ST_S'), package: S }, { ...tabl('ZAGF_ST_TS'), package: S }, { ...srvb('ZUI_AGF_ST_S_O4'), package: S }]);
+  check('descriptor standardAbap -> CLAS UNICODE X', xmlOf('CLAS', 'ZCL_AGF_ST_S')?.VSEOCLASS?.UNICODE === 'X');
+  check('descriptor standardAbap -> TABL without language version', !('ABAP_LANGUAGE_VERSION' in (xmlOf('TABL', 'ZAGF_ST_TS')?.DD02V || {})) && !xmlOf('TABL', 'ZAGF_ST_TS')?.TABL_EXTRAS);
+  check('descriptor standardAbap -> SRVB without language version', !('ABAP_LANGU_VERSION' in (xmlOf('SRVB', 'ZUI_AGF_ST_S_O4')?.SRVB?.METADATA || {})));
+  // a) package.devc.xml
+  run([{ ...clas('ZCL_AGF_ST_A'), package: A }]);
+  check('package.devc.xml language version -> CLAS UNICODE 5', xmlOf('CLAS', 'ZCL_AGF_ST_A')?.VSEOCLASS?.UNICODE === '5');
+  // d) nothing known -> error; c) objects in the folder
+  const rootListed = (() => { for (let p = root, n = 0; p && n < 50; p = repo.parentPackage(p), n++) if (repo.descriptorPackages.get(p)?.languageVersion) return p; return null; })();
+  if (rootListed) log(`  skip missing -> error: root package inherits from descriptor package ${rootListed}`);
+  else {
+    const err = errorOf(() => run([{ ...clas('ZCL_AGF_ST_N'), package: N }]));
+    check('no package/descriptor/object info -> error', !!err && /cannot determine the ABAP language version/.test(err), err || 'no error');
+    check('error leaves no file', !repo.get('CLAS', 'ZCL_AGF_ST_N'));
+  }
+  run([{ ...clas('ZCL_AGF_ST_N'), package: N, abapLanguageVersion: 'cloud' }]);
+  run([{ type: 'INTF', name: 'ZIF_AGF_ST_N', package: N, description: 'self test', source: 'INTERFACE zif_agf_st_n PUBLIC.\nENDINTERFACE.' }]);
+  check('objects in the package folder -> INTF UNICODE 5', xmlOf('INTF', 'ZIF_AGF_ST_N')?.VSEOINTERF?.UNICODE === '5');
+  const top = serialize(repo, { abapLanguageVersion: 'standard', objects: [{ ...clas('ZCL_AGF_ST_T'), package: C }] }, {});
+  check('top-level abapLanguageVersion applies', xmlOf('CLAS', 'ZCL_AGF_ST_T')?.VSEOCLASS?.UNICODE === 'X');
+  check('explicit value against the package -> warning', top[0].warnings.some((w) => /differs from the package/.test(w)), top[0].warnings.join('; '));
+  // DEVC parent
+  const devcErr = errorOf(() => run([{ type: 'DEVC', name: pk('X'), description: 'x' }]));
+  check('DEVC without parent, not in descriptor -> error', !!devcErr && /parent package is required/.test(devcErr), devcErr || 'no error');
+  run([{ type: 'DEVC', name: D, description: 'abapgit-files self test D' }]);
+  check('DEVC without parent -> parent from descriptor', repo.get('DEVC', D) && path.dirname(repo.get('DEVC', D).dir) === repo.pkgDirs.get(root));
+
+  // generated TABL / SRVB: shape and lean round trip
+  const t = xmlOf('TABL', 'ZAGF_ST_TC'); const f = asList(t?.DD03P_TABLE, 'DD03P');
+  const fld = (n) => f.find((x) => x.FIELDNAME === n) || {};
+  check('TABL CLIDEP from client field', t?.DD02V?.CLIDEP === 'X');
+  check('TABL abap.char(80) -> C/000160/CHAR/000080', ['INTTYPE', 'INTLEN', 'DATATYPE', 'LENG'].map((k) => fld('TITLE')[k]).join() === 'C,000160,CHAR,000080');
+  check('TABL abap.curr(15,2) -> P/000008 + reference', ['INTTYPE', 'INTLEN', 'REFTABLE', 'REFFIELD', 'DECIMALS'].map((k) => fld('AMOUNT')[k]).join() === 'P,000008,ZAGF_ST_TC,CURRENCY,000002');
+  check('TABL ABAP_BOOLEAN -> VALEXI/SHLPORIGIN F', fld('IS_DONE').SHLPORIGIN === 'F' && fld('IS_DONE').VALEXI === 'X');
+  check('TABL draft include', fld('.INCLUDE').PRECFIELD === 'SYCH_BDL_DRAFT_ADMIN_INC' && fld('.INCLUDE').GROUPNAME === '%ADMIN');
+  const sb = xmlOf('SRVB', 'ZUI_AGF_ST_C_O4')?.SRVB; const sw = xmlOf('SRVB', 'ZAPI_AGF_ST_C_O4')?.SRVB;
+  check('SRVB default: OData V4 UI, published', sb?.CONTENT?.BIND_TYPE_VERSION === 'V4' && !sb?.CONTENT?.BIND_TYPE_CATEGORY && sb?.PUBLISHED === 'true' && sb?.ALLOWED_ACTION === 'UNPUBLISH');
+  check('SRVB Web API: BIND_TYPE_CATEGORY 1, published false', sw?.CONTENT?.BIND_TYPE_CATEGORY === '1' && !('PUBLISHED' in sw) && sw?.ALLOWED_ACTION === 'PUBLISH');
+  for (const [type, name] of [['TABL', 'ZAGF_ST_TC'], ['TABL', 'ZAGF_ST_TS'], ['SRVB', 'ZUI_AGF_ST_C_O4'], ['SRVB', 'ZAPI_AGF_ST_C_O4'], ['SRVB', 'ZUI_AGF_ST_S_O4']]) {
+    const lean = deserializeObject(repo, repo.get(type, name));
+    const before = fs.readFileSync(repo.get(type, name).files.get('xml'));
+    const file = repo.get(type, name).files.get('xml');
+    fs.unlinkSync(file); repo.scan();
+    serializeObject(repo, JSON.parse(JSON.stringify(lean)));
+    repo.scan();
+    check(`${type} ${name}: deserialize without "xml", re-create identical`, !lean.xml && fs.readFileSync(file).equals(before), lean.xml ? `xml: ${JSON.stringify(lean.xml)}` : '');
+  }
+  if (verbose) {
+    for (const [type, name] of [['TABL', 'ZAGF_ST_TC'], ['SRVB', 'ZUI_AGF_ST_C_O4']]) {
+      log(`--- ${path.relative(tmp, repo.get(type, name).files.get('xml'))}`);
+      log(fs.readFileSync(repo.get(type, name).files.get('xml'), 'utf8'));
+    }
+  }
+  return failures;
+}
+
+function selftest(root, { types, keep = false, verbose = false, descriptor }) {
+  const tmp = copyRepo(root, descriptor);
   const out = [];
   const log = (s) => out.push(s);
   let failures = 0;
@@ -1254,6 +1764,9 @@ function selftest(root, { types, keep = false, verbose = false }) {
         for (const w of r.warnings) log(`(warning ${r.object}: ${w})`);
       }
     }
+
+    // 3. language-version derivation, DEVC parent, TABL/SRVB from friendly JSON
+    failures += selftestNewTypes(tmp, repo, log, verbose);
   } finally {
     if (!keep) fs.rmSync(tmp, { recursive: true, force: true });
     else out.push(`\n(kept copy: ${tmp})`);
@@ -1286,6 +1799,8 @@ const USAGE = `abapgit-files - JSON <-> abapGit files
                                      [--types CLAS,DDLS] [--full] [--compact]
   node abapgit-files.mjs selftest    <repo root> [--types CLAS,DDLS] [--keep] [--verbose]
 
+  --descriptor FILE: installation descriptor (default <repo>/installer/installation-descriptor.json),
+                     used for the ABAP language version and the parent of new packages.
 Input on stdin: use "-" (or omit the file) for serialize.`;
 
 async function readStdin() {
@@ -1303,7 +1818,7 @@ async function main() {
     const text = !pos[0] || pos[0] === '-' ? await readStdin() : fs.readFileSync(pos[0], 'utf8');
     let input;
     try { input = JSON.parse(text.replace(/^﻿/, '')); } catch (e) { fail(`invalid JSON input: ${e.message}`); }
-    const repo = new Repo(repoRoot, { rootPackage: opt['root-package'] || input.rootPackage });
+    const repo = new Repo(repoRoot, { rootPackage: opt['root-package'] || input.rootPackage, descriptor: opt.descriptor });
     const results = serialize(repo, input, { dryRun: !!opt['dry-run'] });
     const rel = (f) => path.relative(repo.root, f).replace(/\\/g, '/');
     console.log(JSON.stringify(results.map((r) => ({
@@ -1315,7 +1830,7 @@ async function main() {
     return 0;
   }
   if (cmd === 'deserialize') {
-    const repo = new Repo(pos[0] || opt.repo || fail('repo root is required'), { rootPackage: opt['root-package'] });
+    const repo = new Repo(pos[0] || opt.repo || fail('repo root is required'), { rootPackage: opt['root-package'], descriptor: opt.descriptor });
     const objs = selectObjects(repo, {
       objects: list(opt.objects), packages: list(opt.package), recursive: !!opt.recursive, all: !!opt.all, types: list(opt.types)?.map((t) => t.toUpperCase()),
     });
@@ -1325,7 +1840,7 @@ async function main() {
     return 0;
   }
   if (cmd === 'selftest') {
-    const r = selftest(pos[0] || opt.repo || fail('repo root is required'), { types: list(opt.types)?.map((t) => t.toUpperCase()), keep: !!opt.keep, verbose: !!opt.verbose });
+    const r = selftest(pos[0] || opt.repo || fail('repo root is required'), { types: list(opt.types)?.map((t) => t.toUpperCase()), keep: !!opt.keep, verbose: !!opt.verbose, descriptor: opt.descriptor });
     console.log(r.text);
     console.log(r.failures ? `\nSELFTEST: ${r.failures} type(s) with differences` : '\nSELFTEST: OK');
     return r.failures ? 1 : 0;
