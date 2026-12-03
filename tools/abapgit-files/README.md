@@ -50,6 +50,43 @@ Typical agent loop: `deserialize` the objects to change, edit `source` (and
 `description` etc.) in the JSON, `serialize` it back, check `git diff`, run
 abaplint, commit.
 
+## MCP server
+
+`mcp-server.mjs` exposes the same logic as a local MCP server (stdio, zero
+dependencies, imports `abapgit-files.mjs`). An agent then writes a whole set of
+objects in one tool call instead of shelling out to the CLI with JSON files.
+
+| Tool | Input | Result |
+|------|-------|--------|
+| `write_objects` | `repo`, `objects` (per-object JSON as below), optional `packages` (`[{name, description, parent}]`, created first) | `OK: ...` or `ERRORS: ...`, then one line per object (`created`/`updated`/`unchanged`/`deleted`, files, `WARN:`). A failing object does not stop the others; its line says what to fix. |
+| `read_objects` | `repo`, `objects` (`["TYPE:NAME", "NAME"]`) | compact JSON as `deserialize`, to edit and write back |
+| `check` | `repo`, optional `package` (with sub-packages) | local check without SAP: names referenced in CDS (`select from`, `join`, `projection on`, `composition of`, `association to`, `redirected to`), BDEF (`define behavior for`, `persistent table`, `draft table`, `implementation in class`), SRVD (`expose`), DDLX, DCLS, SRVB and behavior pools exist in the repo; names not starting with Z/Y count as SAP objects; names found in another abapGit clone next to the repo are reported as info. Also: declared name = file name (DDLS, CLAS, INTF, SRVD, BDEF), XML parses. Runs the `abaplint` CLI in addition if it is installed. |
+| `commit_push` | `repo`, `message`, optional `paths` (default: starting folder and `installer/`) | `OK <hash> pushed to <branch>` or the git error. Pushes the current branch, never forces. |
+
+Registration in a project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "abapgit-files": {
+      "command": "node",
+      "args": ["C:/path/to/abap-installation-kit/tools/abapgit-files/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+The tool schemas are kept small on purpose (about 2 000 characters for all four):
+they are part of the agent's context on every call. The per-type keys are listed
+in this README; error messages name the wrong key or missing value.
+
+Folder logic `FULL`: the root package name is taken from the installation
+descriptor where unambiguous (parent of the descriptor packages that are
+first-level folders), so a new first-level package can name its real parent.
+
+Smoke test (temporary repo in the OS temp folder, also tests `commit_push`
+against a local bare remote): `node mcp-smoke.mjs [--keep]`.
+
 ## JSON shape
 
 ```json

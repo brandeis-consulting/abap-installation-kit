@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -1848,6 +1849,12 @@ async function main() {
   fail(`unknown command "${cmd}"\n\n${USAGE}`);
 }
 
-main().then((rc) => { process.exitCode = rc; }).catch((e) => {
-  if (e instanceof UserError) { console.error(`error: ${e.message}`); process.exitCode = 2; } else { console.error(e); process.exitCode = 3; }
-});
+// Library API (used by mcp-server.mjs). The CLI runs only when this file is executed directly.
+export { UserError, Repo, serialize, serializeObject, deserializeObject, selectObjects, nameToFile, stripCdsComments, WRITTEN };
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+if (isMain) {
+  main().then((rc) => { process.exitCode = rc; }).catch((e) => {
+    if (e instanceof UserError) { console.error(`error: ${e.message}`); process.exitCode = 2; } else { console.error(e); process.exitCode = 3; }
+  });
+}
