@@ -6036,6 +6036,11 @@ CLASS lcl_kit IMPLEMENTATION.
     " uses CDS types)
     DATA(lt_objects) = inactive_objects( ).
     DATA(lv_before) = lines( lt_objects ).
+    IF lv_before = 0.
+      " found before an earlier step of this run (e.g. the pull) activated the objects
+      r = `Nothing inactive any more (activated by an earlier step of this run)`.
+      RETURN.
+    ENDIF.
     IF i_test = abap_true.
       r = |{ lv_before } object(s): record in { COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| &&
           |, mass activation in up to 5 passes while the number decreases|.
