@@ -974,7 +974,8 @@ function tablField(f, table, c) {
     return sortKeys('TABL', 'DD03P', e);
   }
   const name = String(f.name || fail(`TABL ${c.name}: field without "name"`)).toUpperCase();
-  const type = String(f.type || fail(`TABL ${c.name}: field ${name} without "type" (data element or abap.<type>(<len>))`));
+  const type = String(f.type || fail(`TABL ${c.name}: field ${name} without "type" (data element or abap.<type>(<len>))`
+    + (f.reference ? `; "reference" is only the currency/unit field of an amount/quantity - put the data element "${f.reference}" in "type"` : '')));
   const notNull = f.notNull ?? !!f.key;
   const m = /^abap\.(\w+)(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$/i.exec(type);
   set('FIELDNAME', name);

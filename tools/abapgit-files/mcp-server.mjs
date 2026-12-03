@@ -40,7 +40,7 @@ const TOOLS = [
   {
     name: 'write_objects',
     description: 'Create/update ABAP objects as abapGit files. Object keys: type,name,package,description,source; '
-      + 'CLAS +testclasses,localsImp,localsDef; TABL fields[{name,key,type,reference}|{include,group}]; '
+      + 'CLAS +testclasses,localsImp,localsDef; TABL fields[{name,key,type (data element|abap.char(10)),reference (curr/quan only)}|{include,group}]; '
       + 'SRVB serviceDefinition,bindingType; DTEL domain|dataType+length,labels; DOMA dataType,length,values; '
       + 'MSAG messages; delete:true. Omitted keys keep existing values. Language version comes from the package: omit it.',
     inputSchema: {
