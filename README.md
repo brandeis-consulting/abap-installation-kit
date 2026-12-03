@@ -63,11 +63,13 @@ that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the
 All parameters – including the ones not on the screen (`s_repo`, `p_safe`, `s_go`, `p_nodisp`, `p_verify`,
 package and Basis settings) – work with `SUBMIT`. F1 texts: method `show_help` in the report.
 
-**Basis steps** (`p_basis`, `SUBMIT` only; usually the role administration does them): the kit runs the steps
-Basis and My user of the [app deployer](#app-deployer) as well – role `p_role` with the technical catalogs,
-business catalog `p_bcat` (local in this client), assignment to `p_user`; the role is recorded in `p_rltrk`.
-Role and business catalog default to the proposals of the installation descriptor (`launchpad`). Uninstall
-reverses them. Findings `ROLE_*`, `BCAT_*`, `USER_*`, `NO_AUTH`: see the app deployer.
+**Fiori apps: deploy up to step** (radio buttons `p_lpdev`, `p_lpbas`, `p_lpusr`, valid for all apps of the
+run): Developer (default) – catalog, launchpad apps, SU24 values; Basis – in addition role `p_role` with the
+technical catalogs (text `p_rolds`) and business catalog `p_bcat` (local in this client), the role recorded in
+`p_rltrk`; My user – in addition the role assigned to `p_user`. The kit hands the stage to the
+[app deployer](#app-deployer) for every app. Role, role text and business catalog default to the proposals of the
+installation descriptor (`launchpad.role`, `launchpad.roleDescription`, `launchpad.businessCatalog`). Uninstall
+reverses the chosen stage. Findings `ROLE_*`, `BCAT_*`, `USER_*`, `NO_AUTH`: see the app deployer.
 
 ```abap
 SUBMIT zaik_install_and_repair
@@ -218,11 +220,23 @@ technical catalog.
 | 3 My user | Assigns the role to a user (default: yourself), user comparison, clears the user's launchpad cache | User | – (user master of this client) |
 
 Test run first (default): it lists what is missing and what each step would do (column EXPLAIN: what happens,
-transport, reversible). Existing content is never overwritten. A role is only changed, assigned or deleted if the
-deployer created it (comment line); a role of the role administration or a cross-client business catalog only
-gets a hint. **Uninstall** reverses the chosen steps (My user, Basis, Developer): removes the assignment, deletes
-the role (only if the deployer created it), removes the app's references from the business catalog, deletes
-launchpad app, SU24 values and catalog.
+transport, reversible). Existing content is never overwritten, with one exception: SU24 values of an object
+named in the input that differ are written again from the input (`SU24_UPDATE`; objects only in SU24 stay).
+
+**Authorization values come from SU24 only.** The role gets the SU24 default values of its apps, merged with the
+values maintained in PFCG (they stay); the deployer never adds `*`. A field without a default value stays open
+(`ROLE_OPEN`) – then the role grants nothing for it until the role administration maintains it. Where every value
+is meant (e.g. a monitor over all processes), the installation descriptor delivers `*` as the SU24 default value.
+When an open field gets an SU24 value later, the next run merges it into the role.
+
+**Roles of other origin** (not created by the deployer) are extended as well: catalogs into the menu, SU24 values
+merged, the role assigned. Uninstall then removes only the catalog nodes from the menu and the assignment – the
+role stays (`UNINST_MENU`). A role the deployer created is deleted on uninstall. SAP roles (`SAP_*`, `/SAP*`) are
+never changed (`ROLE_FOREIGN`): copy them first. A cross-client business catalog only gets a hint.
+
+**Uninstall** reverses the chosen steps (My user, Basis, Developer): removes the assignment, deletes or reduces the
+role as above, removes the app's references from the business catalog, deletes launchpad app, SU24 values and
+catalog.
 
 ### Authorizations
 
