@@ -5582,6 +5582,14 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA lt_concepts TYPE STANDARD TABLE OF sotr_conc WITH EMPTY KEY.
     DATA lt_used     TYPE STANDARD TABLE OF sotr_conc WITH EMPTY KEY.
     DATA lv_langu    TYPE spras.
+    " typed like the interface of BTFR_DELETE_SINGLE_TEXT (an inline xsdbool( ) dumps there)
+    DATA lv_string   TYPE c LENGTH 1.
+    DATA lv_record   TYPE c LENGTH 1.
+    DATA lv_now      TYPE c LENGTH 1 VALUE 'X'.
+    DATA lv_request  TYPE trkorr.
+    lv_string  = i_long.
+    lv_request = p_trkorr.
+    lv_record  = COND #( WHEN lv_request IS NOT INITIAL THEN 'X' ).
     IF i_long = abap_true.
       SELECT concept FROM sotr_headu WHERE paket = @i_package INTO TABLE @lt_concepts.
       IF lt_concepts IS NOT INITIAL.
@@ -5606,10 +5614,10 @@ CLASS lcl_kit IMPLEMENTATION.
         EXPORTING
           concept                  = lv_concept
           langu                    = lv_langu
-          flag_string              = i_long
-          flag_correction_entry    = xsdbool( p_trkorr IS NOT INITIAL )
-          corr_num                 = p_trkorr
-          use_korrnum_immediatedly = abap_true
+          flag_string              = lv_string
+          flag_correction_entry    = lv_record
+          corr_num                 = lv_request
+          use_korrnum_immediatedly = lv_now
         EXCEPTIONS
           OTHERS                   = 1.
       IF sy-subrc <> 0.
