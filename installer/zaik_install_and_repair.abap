@@ -5724,6 +5724,33 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA lt_seen TYPE string_table.
     DATA(lv_harmless) = 0.
     DATA(lv_errors)   = 0.
+    " objects abapGit could not import because their package records no changes: abapGit reports
+    " two errors per object ("Change recording must be activated for package X", "Import of object
+    " ... failed") - one row per package instead, the kit sets the recording (PKG_RECORD) and pulls
+    " again; what still fails then shows up in the next pull's log
+    TYPES: BEGIN OF ty_rec,
+             package TYPE string,
+             count   TYPE i,
+           END OF ty_rec.
+    DATA lt_rec        TYPE SORTED TABLE OF ty_rec WITH UNIQUE KEY package.
+    DATA lt_rec_prefix TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    LOOP AT lt_messages INTO DATA(lv_rec_msg).
+      " (?-x): ABAP runs PCRE in extended mode, blanks in the pattern would be ignored
+      FIND PCRE `(?-x)^(.*)Change recording must be activated for package (\S+)` IN lv_rec_msg
+           SUBMATCHES DATA(lv_rec_prefix) DATA(lv_rec_pkg).
+      IF sy-subrc <> 0.
+        CONTINUE.
+      ENDIF.
+      INSERT lv_rec_prefix INTO TABLE lt_rec_prefix.
+      READ TABLE lt_rec ASSIGNING FIELD-SYMBOL(<ls_rec>) WITH TABLE KEY package = lv_rec_pkg.
+      IF sy-subrc <> 0.
+        INSERT VALUE #( package = lv_rec_pkg ) INTO TABLE lt_rec ASSIGNING <ls_rec>.
+      ENDIF.
+      <ls_rec>-count += 1.
+      IF NOT line_exists( mt_record_pkgs[ table_line = |{ lv_rec_pkg }\|{ ls_repo-package }| ] ).
+        APPEND |{ lv_rec_pkg }\|{ ls_repo-package }| TO mt_record_pkgs.
+      ENDIF.
+    ENDLOOP.
     LOOP AT lt_messages INTO DATA(lv_message).
       IF lv_message CS 'exceeds ABAP 30-characters' OR lv_message CS 'Import of translations for'.
         lv_harmless += 1.
@@ -5732,11 +5759,12 @@ CLASS lcl_kit IMPLEMENTATION.
       IF lv_message CP 'E *' OR lv_message CP 'A *'.
         lv_errors += 1.
       ENDIF.
-      " a subpackage abapGit cannot create without change recording: the kit creates it (PKG_RECORD)
-      " (?-x): ABAP runs PCRE in extended mode, blanks in the pattern would be ignored
-      FIND PCRE `(?-x)Change recording must be activated for package (\S+)` IN lv_message SUBMATCHES DATA(lv_rec_pkg).
-      IF sy-subrc = 0 AND NOT line_exists( mt_record_pkgs[ table_line = |{ lv_rec_pkg }\|{ ls_repo-package }| ] ).
-        APPEND |{ lv_rec_pkg }\|{ ls_repo-package }| TO mt_record_pkgs.
+      IF lt_rec_prefix IS NOT INITIAL.
+        FIND PCRE `(?-x)^(.*)(Change recording must be activated|Import of object .* failed)` IN lv_message
+             SUBMATCHES DATA(lv_msg_prefix).
+        IF sy-subrc = 0 AND line_exists( lt_rec_prefix[ table_line = lv_msg_prefix ] ).
+          CONTINUE.   " in the row per package below
+        ENDIF.
       ENDIF.
       CHECK NOT line_exists( lt_seen[ table_line = lv_message ] ).
       APPEND lv_message TO lt_seen.
@@ -5747,6 +5775,11 @@ CLASS lcl_kit IMPLEMENTATION.
       add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
            i_info = |{ lv_harmless } message(s) on translations of package texts ignored (known abapGit limit, harmless)| ).
     ENDIF.
+    LOOP AT lt_rec INTO DATA(ls_rec).
+      add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
+           i_info = |Package { ls_rec-package } records no changes: { ls_rec-count } object(s) not imported - | &&
+                    |the kit sets the recording (PKG_RECORD) and pulls again| ).
+    ENDLOOP.
     r = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
                 WHEN lv_status = 'E' AND lv_errors > 0
                                              THEN |ERROR: pulled with errors ({ lv_errors } error(s), see PULL_LOG)|
