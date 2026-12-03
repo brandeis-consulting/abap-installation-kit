@@ -12,6 +12,7 @@ follows the two contracts below.
 | Path | What |
 | --- | --- |
 | [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) | The installer: one report, no DDIC objects, no text pool. Paste it into `$TMP` and run it. Not an abapGit object, so an uninstall never deletes it. |
+| [`installer/zaik_app_deployer.abap`](installer/zaik_app_deployer.abap) | The app deployer `ZAIK_APP_DEPLOYER`: checks, creates and deletes launchpad catalogs, launchpad apps and SU24 values. The installer installs it into `$TMP` itself (step `DEPLOYER`) and calls it; on its own it deploys one app without Git (values on the screen). |
 | [`src/`](src/) | The deployment descriptor contract (package `ZAIK`): enhancement spot `ZAIK_DEPLOYMENT_DESCRIPTORS` with one BAdI per object type. The installer installs it itself before the first project repository. |
 
 ## Install the kit
@@ -113,8 +114,9 @@ IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
    Your repository then depends on this repository's package `ZAIK` (the kit installs it first).
 4. **Run the kit** with your entry repository as **Entry repository (GitHub)**. Without a published descriptor you
    can pass it as JSON (`SUBMIT ... WITH p_desc = ...`).
-5. **Single apps without Git:** mode **Deploy one app** creates launchpad app and SU24 values of one service
-   binding from its deployment descriptor – useful while developing a new app.
+5. **Single apps without Git:** run `ZAIK_APP_DEPLOYER` (copy it into `$TMP` like the installer) with service
+   binding, catalog, semantic object, action, UI5 app ID, BSP and tile texts on the screen – it creates the
+   launchpad app and the SU24 start authorization; useful while developing a new app.
 
 ## Private repositories
 

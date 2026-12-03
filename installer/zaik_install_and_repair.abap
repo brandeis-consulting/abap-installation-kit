@@ -170,6 +170,16 @@
 *& the deployment descriptors via a dynamic GET BADI, so the kit has no static
 *& dependency on abapGit or on the installed repositories.
 *&
+*& Deployment data (launchpad app, SU24 values) comes first from the
+*& installation descriptor, keys apps (per service binding) and
+*& jobCatalogs (per application job catalog); a BAdI deployment
+*& descriptor is read only for an object not listed there. The BAdIs
+*& are being phased out: productive code should not depend on the kit.
+*& Checking, creating and deleting this content is done by the app
+*& deployer ZAIK_APP_DEPLOYER (installer/zaik_app_deployer.abap, $TMP
+*& like the kit; usable alone for one app without Git). The kit installs
+*& it itself (step DEPLOYER) and calls it with the content as JSON.
+*&
 *& Git problems (caused by partial or failed pulls):
 *&  ORPHAN_TADIR  TADIR entry without object (SMIM without MIME folder,
 *&                DCLS without source, package without TDEVC, SOTR
@@ -381,6 +391,9 @@ PARAMETERS p_verify TYPE abap_bool DEFAULT abap_true NO-DISPLAY.
 " installation descriptor as JSON instead of reading it from GitHub (SUBMIT only: tests, projects
 " without a descriptor on GitHub)
 PARAMETERS p_desc TYPE string NO-DISPLAY.
+" source of the app deployer ZAIK_APP_DEPLOYER (raw URL; empty = branch main of the kit's repository,
+" '-' = do not compare, use the installed version)
+PARAMETERS p_dplsrc TYPE string NO-DISPLAY.
 
 
 " Installation descriptor (installer/installation-descriptor.json of the entry repository): the contract with
@@ -419,6 +432,39 @@ CLASS lcl_descriptor DEFINITION FINAL.
              role             TYPE string,
              business_catalog TYPE string,
            END OF ty_launchpad,
+           " deployment data of an app or job catalog (keys apps / jobCatalogs): launchpad app and
+           " SU24 default values - what abapGit cannot deliver
+           BEGIN OF ty_launchpad_app,
+             catalog         TYPE string,
+             semantic_object TYPE string,
+             action          TYPE string,
+             ui5_app_id      TYPE string,
+             bsp             TYPE string,
+             texts           TYPE STANDARD TABLE OF ty_title WITH EMPTY KEY,
+           END OF ty_launchpad_app,
+           BEGIN OF ty_field,
+             field  TYPE string,
+             values TYPE string_table,
+           END OF ty_field,
+           BEGIN OF ty_authorization,
+             object TYPE string,
+             okflag TYPE string,
+             fields TYPE STANDARD TABLE OF ty_field WITH EMPTY KEY,
+           END OF ty_authorization,
+           BEGIN OF ty_su24,
+             object         TYPE string,    " G4BA (service group) or SAJC (job catalog)
+             name           TYPE string,
+             authorizations TYPE STANDARD TABLE OF ty_authorization WITH EMPTY KEY,
+           END OF ty_su24,
+           BEGIN OF ty_app,
+             service_binding TYPE string,
+             launchpad_app   TYPE ty_launchpad_app,
+             su24            TYPE ty_su24,
+           END OF ty_app,
+           BEGIN OF ty_job_catalog,
+             job_catalog TYPE string,
+             su24        TYPE ty_su24,
+           END OF ty_job_catalog,
            BEGIN OF ty_descriptor,
              schema_version      TYPE i,
              root_package        TYPE string,
@@ -428,6 +474,8 @@ CLASS lcl_descriptor DEFINITION FINAL.
              packages            TYPE STANDARD TABLE OF ty_package WITH EMPTY KEY,
              repositories        TYPE STANDARD TABLE OF ty_repository WITH EMPTY KEY,
              launchpad           TYPE ty_launchpad,
+             apps                TYPE STANDARD TABLE OF ty_app WITH EMPTY KEY,
+             job_catalogs        TYPE STANDARD TABLE OF ty_job_catalog WITH EMPTY KEY,
            END OF ty_descriptor.
 
     CLASS-DATA gs        TYPE ty_descriptor READ-ONLY.
@@ -441,9 +489,14 @@ CLASS lcl_descriptor DEFINITION FINAL.
     CLASS-METHODS raw_url IMPORTING i_url TYPE csequence RETURNING VALUE(r) TYPE string.
     "! abapCloud -> '5', standardAbap -> ' ' (TDEVC-PACKAGE_KIND)
     CLASS-METHODS package_kind IMPORTING i_language_version TYPE csequence RETURNING VALUE(r) TYPE char1.
-  PRIVATE SECTION.
+    "! A text file via HTTPS (descriptor, source of the app deployer)
     CLASS-METHODS fetch IMPORTING i_url TYPE string EXPORTING e_json TYPE string e_error TYPE string.
-    CLASS-METHODS fetch_abapgit IMPORTING i_repo TYPE string EXPORTING e_json TYPE string e_error TYPE string.
+    "! A file of installer/ via the abapGit API (when HTTPS to raw.githubusercontent.com is not possible)
+    CLASS-METHODS fetch_abapgit IMPORTING i_repo   TYPE string
+                                          i_branch TYPE string DEFAULT `main`
+                                          i_file   TYPE string DEFAULT `installation-descriptor.json`
+                                EXPORTING e_json   TYPE string
+                                          e_error  TYPE string.
 ENDCLASS.
 
 
@@ -514,6 +567,12 @@ CLASS lcl_descriptor IMPLEMENTATION.
     LOOP AT gs-repositories ASSIGNING FIELD-SYMBOL(<ls_repo>).
       <ls_repo>-package = to_upper( condense( <ls_repo>-package ) ).
     ENDLOOP.
+    LOOP AT gs-apps ASSIGNING FIELD-SYMBOL(<ls_app>).
+      <ls_app>-service_binding = to_upper( condense( <ls_app>-service_binding ) ).
+    ENDLOOP.
+    LOOP AT gs-job_catalogs ASSIGNING FIELD-SYMBOL(<ls_job>).
+      <ls_job>-job_catalog = to_upper( condense( <ls_job>-job_catalog ) ).
+    ENDLOOP.
     r = abap_true.
   ENDMETHOD.
 
@@ -581,7 +640,7 @@ CLASS lcl_descriptor IMPLEMENTATION.
     " abapGit API (ZCL_ABAPGIT_GIT_PORCELAIN=>PULL_BY_BRANCH), called dynamically: the kit has no
     " static dependency on abapGit. Reads the files of branch main without changing anything
     DATA lr_result TYPE REF TO data.
-    DATA lv_branch TYPE string VALUE `refs/heads/main`.
+    DATA(lv_branch) = |refs/heads/{ i_branch }|.
     DATA lv_repo   TYPE string.
     FIELD-SYMBOLS: <ls_result> TYPE any,
                    <lt_files>  TYPE ANY TABLE,
@@ -605,14 +664,14 @@ CLASS lcl_descriptor IMPLEMENTATION.
             ASSIGN COMPONENT 'PATH' OF STRUCTURE <ls_file> TO <lv_path>.
             CHECK sy-subrc = 0 AND <lv_path> = `/installer/`.
             ASSIGN COMPONENT 'FILENAME' OF STRUCTURE <ls_file> TO <lv_name>.
-            CHECK sy-subrc = 0 AND <lv_name> = `installation-descriptor.json`.
+            CHECK sy-subrc = 0 AND <lv_name> = i_file.
             ASSIGN COMPONENT 'DATA' OF STRUCTURE <ls_file> TO <lv_data>.
             CHECK sy-subrc = 0.
             e_json = cl_abap_codepage=>convert_from( <lv_data> ).
             RETURN.
           ENDLOOP.
         ENDIF.
-        e_error = |installer/installation-descriptor.json not in { i_repo } (branch main)|.
+        e_error = |installer/{ i_file } not in { i_repo } (branch { i_branch })|.
       CATCH cx_root INTO DATA(lx_git).
         e_error = |{ lx_git->get_text( ) } (abapGit developer version needed)|.
     ENDTRY.
@@ -818,6 +877,7 @@ CLASS lcl_kit DEFINITION FINAL.
              obj_name   TYPE sobj_name,
              devclass   TYPE devclass,
              descriptor TYPE ty_c_descriptor,
+             source     TYPE string,          " JSON = installation descriptor, BADI = deployment descriptor
            END OF ty_c_object,
            BEGIN OF ty_c_error,
              object   TYPE trobjtype,
@@ -992,10 +1052,38 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS stable_id IMPORTING i_key TYPE string RETURNING VALUE(r) TYPE string.
     METHODS catalog_references IMPORTING i_catalog TYPE string i_broken TYPE abap_bool
                                RETURNING VALUE(r) TYPE string.
-    METHODS create_catalog IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
-    METHODS create_lp_app IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
-    METHODS create_su24 IMPORTING i_object TYPE trobjtype i_name TYPE sobj_name i_test TYPE abap_bool
-                        RETURNING VALUE(r) TYPE string.
+    " app deployer (report ZAIK_APP_DEPLOYER, $TMP like the kit): checks, creates and deletes launchpad
+    " catalogs, launchpad apps and SU24 values; the kit passes the content as JSON and reads its findings
+    TYPES: BEGIN OF ty_d_row,           " same structure as LCL_DEPLOYER=>TY_ROW of the deployer
+             category TYPE c LENGTH 14,
+             object   TYPE trobjtype,
+             obj_name TYPE sobj_name,
+             info     TYPE string,
+             action   TYPE string,
+             follow   TYPE abap_bool,
+             result   TYPE string,
+           END OF ty_d_row,
+           tt_d_row  TYPE STANDARD TABLE OF ty_d_row WITH EMPTY KEY,
+           ty_d_line TYPE c LENGTH 255,
+           tt_d_line TYPE STANDARD TABLE OF ty_d_line WITH EMPTY KEY.
+    CONSTANTS: c_deployer     TYPE c LENGTH 17 VALUE 'ZAIK_APP_DEPLOYER',
+               c_deployer_url TYPE string
+                 VALUE `https://raw.githubusercontent.com/brandeis-consulting/abap-installation-kit/main/installer/zaik_app_deployer.abap`.
+    DATA mt_deployer_src   TYPE tt_d_line.
+    DATA mv_deployer_read  TYPE abap_bool.
+    DATA mv_deployer_error TYPE string.
+    METHODS deployer IMPORTING is_content TYPE ty_content
+                               i_uninst   TYPE abap_bool DEFAULT abap_false
+                               i_item     TYPE string OPTIONAL
+                               i_test     TYPE abap_bool
+                     EXPORTING et_rows    TYPE tt_d_row
+                               e_error    TYPE string.
+    METHODS deployer_item IMPORTING i_category TYPE csequence i_object TYPE trobjtype i_name TYPE sobj_name
+                                    i_test TYPE abap_bool
+                          RETURNING VALUE(r) TYPE string.
+    METHODS deployer_state RETURNING VALUE(r) TYPE string.
+    METHODS find_deployer IMPORTING i_kind TYPE string.
+    METHODS install_deployer IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS exception_text IMPORTING ix TYPE REF TO cx_root RETURNING VALUE(r) TYPE string.
     " Basis steps (P_BASIS): role with the technical catalogs, profile, assignment to P_USER
     METHODS find_basis.
@@ -1913,6 +2001,11 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD fix_all.
+    " the app deployer first: the launchpad and SU24 steps (install and uninstall) call it
+    LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_deployer>) WHERE category = 'DEPLOYER'.
+      fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_deployer> ).
+    ENDLOOP.
+
     " uninstallation: repositories in reverse catalog order, then the rest of the root tree
     IF p_uninst = abap_true.
       DATA(lt_reverse) = repo_catalog( ).
@@ -2249,17 +2342,23 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `Roles are maintained by the role administration (PFCG), not by the kit.`
       WHEN 'AUTH_REQUEST'   THEN `Hint only: send this text to the role administration (Basis). With SU24 proposals ` &&
                                  `PFCG proposes the values when the service or job catalog is added to the role menu.`
-      WHEN 'LP_CATALOG'     THEN `Creates the technical catalog (UIAC) with SAP's launchpad API CL_SUI_TM_CAT_WRITER ` &&
+      WHEN 'DEPLOYER'       THEN `Creates or updates the app deployer ZAIK_APP_DEPLOYER (INSERT REPORT, after a syntax check) ` &&
+                                 `as a report in $TMP from installer/zaik_app_deployer.abap of the kit's repository (branch ` &&
+                                 `main, or P_DPLSRC). Like the kit it is a tool of the development system: not transported, ` &&
+                                 `nothing depends on it. The launchpad and SU24 steps (LP_*, SU24_*, UNINST_LP) run in it. ` &&
+                                 `Not touched by an uninstall. Reversible: delete the report.`
+      WHEN 'LP_CATALOG'     THEN `Via the app deployer (ZAIK_APP_DEPLOYER): ` &&
+                                 `creates the technical catalog (UIAC) with SAP's launchpad API CL_SUI_TM_CAT_WRITER ` &&
                                  `in the Standard ABAP package for Fiori and authorization content (P_FACNAC), recorded in P_TRKORR - a ` &&
                                  `transport brings it to the follow-on systems. Never overwrites. Business catalogs, spaces ` &&
                                  `and roles stay with the role administration (client-dependent). Reversible: delete the UIAC.`
-      WHEN 'LP_APP'         THEN `Creates the launchpad app descriptor item (UIAD: target mapping and tile) with SAP's ` &&
+      WHEN 'LP_APP'         THEN `Via the app deployer (ZAIK_APP_DEPLOYER): creates the launchpad app descriptor item (UIAD: target mapping and tile) with SAP's ` &&
                                  `launchpad API CL_SUI_TM_APP_WRITER in P_FACNAC, recorded in P_TRKORR. Only when the BSP ` &&
                                  `exists; never overwrites (found by catalog, semantic object and action). App and tile ` &&
                                  `ID are derived from catalog, semantic object and action (MD5), so a new installation ` &&
                                  `gets the same IDs and business catalogs keep working. Clear the ` &&
                                  `launchpad caches afterwards (/UI2/INVALIDATE_GLOBAL_CACHES). Reversible: delete the UIAD.`
-      WHEN 'SU24_MISSING'   THEN `Writes the SU24 default values of the application (from its deployment descriptor) with ` &&
+      WHEN 'SU24_MISSING'   THEN `Via the app deployer (ZAIK_APP_DEPLOYER): writes the SU24 default values of the application (from its deployment descriptor) with ` &&
                                  `SAP's SU24 API CL_SU2X_API incl. its consistency check, recorded in P_TRKORR. Only when ` &&
                                  `no SU24 values exist yet. Long-term: PFCG proposes these values for every role that ` &&
                                  `contains the application. Reversible: SU24, delete the values.`
@@ -2283,7 +2382,8 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `apps with the same IDs (derived from catalog, semantic object and action), so the ` &&
                                  `references work again without changes. Apps created by an older kit had random IDs: ` &&
                                  `their references stay broken (see LP_BROKEN_REF).`
-      WHEN 'CONTENT'        THEN `Hint only: which service bindings and job catalogs have a deployment descriptor (BAdI ` &&
+      WHEN 'CONTENT'        THEN `Hint only: which service bindings and job catalogs have deployment data - in the ` &&
+                                 `installation descriptor (keys apps and jobCatalogs, read first) or as deployment descriptor (BAdI ` &&
                                  `ZAIK_FIORI_APP_DEPLOYMENT for service bindings, ZAIK_APP_JOB_DEPLOYMENT for job ` &&
                                  `catalogs; one implementation per object, filter = object name) - ` &&
                                  `read the implementing classes in ADT to see what is created. Catalog titles come ` &&
@@ -2305,7 +2405,8 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `- the role P_ROLE if the kit created it (comment line), incl. user assignments and ` &&
                                  `profile (PFCG), and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
                                  `in P_TRKORR; otherwise they keep its authorization objects alive). Runs before the purge ` &&
-                                 `because the deployment descriptors go with it. Reversible: new installation.`
+                                 `because the deployment descriptors go with it. Apps, SU24 values and catalogs are deleted ` &&
+                                 `by the app deployer (ZAIK_APP_DEPLOYER). Reversible: new installation.`
       WHEN 'VERIFY_UNIT'    THEN `Check after a real installation (P_VERIFY): ABAP Unit tests of the repository with ` &&
                                  `risk level harmless (SAP API CL_AUCV_TASK). A failed test is an error. Changes nothing; ` &&
                                  `details in ADT or SE80 (run the unit tests of the package).`
@@ -2722,6 +2823,37 @@ CLASS lcl_kit IMPLEMENTATION.
         INTO TABLE @DATA(lt_objects).
       CHECK lt_objects IS NOT INITIAL.
 
+      " first the installation descriptor (keys apps / jobCatalogs): an object listed there needs no BAdI;
+      " the BAdI is read only for the others (projects that still have deployment descriptor classes)
+      LOOP AT lt_objects INTO DATA(ls_json_object).
+        DATA(lv_json_found) = abap_false.
+        CLEAR ls_result.
+        IF lv_kind = `fioriapp`.
+          READ TABLE lcl_descriptor=>gs-apps INTO DATA(ls_json_app)
+               WITH KEY service_binding = CONV string( ls_json_object-obj_name ).
+          IF sy-subrc = 0.
+            lv_json_found = abap_true.
+            MOVE-CORRESPONDING ls_json_app-launchpad_app TO ls_result-launchpad_app EXPANDING NESTED TABLES.
+            MOVE-CORRESPONDING ls_json_app-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
+          ENDIF.
+        ELSE.
+          READ TABLE lcl_descriptor=>gs-job_catalogs INTO DATA(ls_json_job)
+               WITH KEY job_catalog = CONV string( ls_json_object-obj_name ).
+          IF sy-subrc = 0.
+            lv_json_found = abap_true.
+            MOVE-CORRESPONDING ls_json_job-su24 TO ls_result-su24 EXPANDING NESTED TABLES.
+          ENDIF.
+        ENDIF.
+        CHECK lv_json_found = abap_true.
+        APPEND VALUE #( object     = ls_json_object-object
+                        obj_name   = ls_json_object-obj_name
+                        devclass   = ls_json_object-devclass
+                        descriptor = ls_result
+                        source     = `JSON` ) TO mt_descriptors.
+        DELETE lt_objects.
+      ENDLOOP.
+      CHECK lt_objects IS NOT INITIAL.
+
       " the BAdI and its interface (enhancement framework table): without them no GET BADI - no dump
       CLEAR: lo_descr, lo_type.
       SELECT SINGLE interface_name FROM badi_main WHERE badi_name = @lv_badi INTO @DATA(lv_intf).
@@ -2776,7 +2908,8 @@ CLASS lcl_kit IMPLEMENTATION.
             APPEND VALUE #( object     = ls_object-object
                             obj_name   = ls_object-obj_name
                             devclass   = ls_object-devclass
-                            descriptor = ls_result ) TO mt_descriptors.
+                            descriptor = ls_result
+                            source     = `BADI` ) TO mt_descriptors.
           CATCH cx_badi_not_implemented.
             " no deployment descriptor for this object: normal (e.g. a binding without app)
             CONTINUE.
@@ -3012,41 +3145,8 @@ CLASS lcl_kit IMPLEMENTATION.
     content_of( EXPORTING i_root = lv_package IMPORTING es_content = DATA(ls_content) ).
     DATA(lv_errors) = ``.
 
-    LOOP AT ls_content-apps INTO DATA(ls_app).
-      SELECT SINGLE app_id FROM sui_tm_mm_app
-        WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
-        INTO @DATA(lv_app_id).
-      CHECK sy-subrc = 0.
-      TRY.
-          DATA(lo_app) = cl_sui_tm_api_factory=>get_modifier_instance( ).
-          lo_app->clear_buffer( ).
-          lo_app->delete_app( VALUE #( app_id = lv_app_id ) ).
-          lo_app->write_to_database( iv_package                  = cl_sui_tm_api_factory=>get_package( iv_app_id = lv_app_id )
-                                     iv_transport                = p_trkorr
-                                     iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
-                                     iv_do_data_base_commit      = abap_true ).
-        CATCH cx_root INTO DATA(lx_app).
-          lv_errors = |{ lv_errors } / app { lv_app_id }: { exception_text( lx_app ) }|.
-      ENDTRY.
-      CLEAR lv_app_id.
-    ENDLOOP.
-
-    " SU24 values of the applications (SU24 API, recorded in P_TRKORR like their creation)
-    DATA(lt_su24) = su24_leftovers( lv_package ).
-    IF lt_su24 IS NOT INITIAL.
-      TRY.
-          DATA(lo_su24) = NEW cl_su2x_api( id_silent = abap_true id_trkorr_su24 = p_trkorr ).
-          LOOP AT lt_su24 INTO DATA(ls_su24_key).
-            LOOP AT lo_su24->su2x_delete_appl_su24( ls_su24_key ) INTO DATA(ls_su24_log) WHERE type CA 'EAX'.
-              lv_errors = |{ lv_errors } / SU24 { ls_su24_key-name }: { ls_su24_log-message }|.
-            ENDLOOP.
-          ENDLOOP.
-          COMMIT WORK.
-        CATCH cx_root INTO DATA(lx_su24).
-          lv_errors = |{ lv_errors } / SU24: { exception_text( lx_su24 ) }|.
-      ENDTRY.
-    ENDIF.
-
+    " the kit's role first (it lists the catalogs), then apps, SU24 values and catalogs by the app
+    " deployer (launchpad API, SU24 API, recorded in P_TRKORR like their creation)
     IF p_basis = abap_true AND ls_content-catalogs IS NOT INITIAL AND role_by_kit( ) = abap_true.
       DATA lv_role_error TYPE c LENGTH 1.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DELETE'
@@ -3064,21 +3164,16 @@ CLASS lcl_kit IMPLEMENTATION.
       COMMIT WORK.
     ENDIF.
 
-    LOOP AT ls_content-catalogs INTO DATA(ls_catalog).
-      SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_catalog).
-      CHECK sy-subrc = 0.
-      TRY.
-          DATA(lo_catalog) = cl_sui_tm_api_factory=>get_cat_modifier_instance( ).
-          lo_catalog->clear_buffer( ).
-          lo_catalog->delete_catalog( VALUE #( id = lv_catalog ) ).
-          lo_catalog->write_to_database( iv_package                  = cl_sui_tm_api_factory=>get_package( iv_cat_id = lv_catalog )
-                                         iv_transport                = p_trkorr
-                                         iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
-                                         iv_do_data_base_commit      = abap_true ).
-        CATCH cx_root INTO DATA(lx_catalog).
-          lv_errors = |{ lv_errors } / catalog { lv_catalog }: { exception_text( lx_catalog ) }|.
-      ENDTRY.
-      CLEAR lv_catalog.
+    deployer( EXPORTING is_content = ls_content
+                        i_uninst   = abap_true
+                        i_test     = abap_false
+              IMPORTING et_rows    = DATA(lt_rows)
+                        e_error    = DATA(lv_error) ).
+    IF lv_error IS NOT INITIAL.
+      lv_errors = |{ lv_errors } / { lv_error }|.
+    ENDIF.
+    LOOP AT lt_rows INTO DATA(ls_row) WHERE result CS 'ERROR'.
+      lv_errors = |{ lv_errors } / { ls_row-object } { ls_row-obj_name }: { ls_row-result }|.
     ENDLOOP.
 
     DATA(lv_after) = lp_leftovers( lv_package ).
@@ -3096,65 +3191,233 @@ CLASS lcl_kit IMPLEMENTATION.
            i_info = mv_content_error ).
     ENDIF.
     IF mv_content_sources IS NOT INITIAL.
+      DATA(lv_from_json) = REDUCE i( INIT n = 0 FOR ls_d IN mt_descriptors WHERE ( source = `JSON` ) NEXT n = n + 1 ).
+      DATA(lv_from_badi) = lines( mt_descriptors ) - lv_from_json.
       add( i_kind = c_install i_category = 'CONTENT' i_object = 'DEVC' i_name = CONV #( content_root( ) )
            i_ok = xsdbool( mv_content_error IS INITIAL )
            i_info = |{ lines( ls_content-catalogs ) } catalog(s), { lines( ls_content-apps ) } app(s), | &&
-                    |{ lines( ls_content-su24 ) } SU24 definition(s) from the deployment descriptors | &&
-                    |of { mv_content_sources }| ).
+                    |{ lines( ls_content-su24 ) } SU24 definition(s) - { lv_from_json } object(s) from the | &&
+                    |installation descriptor (apps, jobCatalogs), { lv_from_badi } from BAdI deployment | &&
+                    |descriptors: { mv_content_sources }| ).
     ENDIF.
-    LOOP AT ls_content-catalogs INTO DATA(ls_catalog).
-      SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_catalog).
-      IF sy-subrc <> 0.
-        add( i_kind = c_install i_category = 'LP_CATALOG' i_object = 'UIAC' i_name = CONV #( ls_catalog-id )
-             i_devclass = p_facnac
-             i_info = |Technical launchpad catalog missing (defined in { mv_content_sources })|
-             i_action = 'Create (launchpad API)' ).
-      ELSE.
-        DATA(lv_broken) = catalog_references( i_catalog = ls_catalog-id i_broken = abap_true ).
-        IF lv_broken IS NOT INITIAL.
-          add( i_kind = c_follow i_category = 'LP_BROKEN_REF' i_object = 'UIAC' i_name = CONV #( ls_catalog-id )
-               i_info = |Business catalog(s) point to apps of { ls_catalog-id } that no longer exist: { lv_broken } | &&
-                        |- add the apps there again (Launchpad Content Manager), then regenerate the roles| ).
-        ENDIF.
-      ENDIF.
-      CLEAR lv_catalog.
-    ENDLOOP.
-    LOOP AT ls_content-apps INTO DATA(ls_app).
-      DATA(lv_name) = CONV sobj_name( |{ ls_app-semantic_object }-{ ls_app-action }| ).
-      SELECT SINGLE app_id FROM sui_tm_mm_app
-        WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
-        INTO @DATA(lv_app_id).
-      CHECK sy-subrc <> 0.
-      IF tadir_exists( i_object = 'WAPA' i_name = CONV #( ls_app-bsp ) ) = abap_false.
-        CONTINUE.   " app of a repository that is not installed (yet)
-      ENDIF.
-      add( i_kind = c_install i_category = 'LP_APP' i_object = 'UIAD' i_name = lv_name i_devclass = p_facnac
-           i_info = |Launchpad app missing: { ls_app-ui5_app_id } (BSP { ls_app-bsp }) in catalog { ls_app-catalog }|
-           i_action = 'Create (launchpad API)' ).
-      CLEAR lv_app_id.
-    ENDLOOP.
-    LOOP AT ls_content-su24 INTO DATA(ls_su24).
-      CHECK tadir_exists( i_object = CONV #( ls_su24-object ) i_name = CONV #( ls_su24-name ) ) = abap_true.
-      SELECT SINGLE name, type FROM usobhash
-        WHERE pgmid = 'R3TR' AND object = @ls_su24-object AND obj_name = @ls_su24-name
-        INTO @DATA(ls_hash).
-      IF sy-subrc <> 0.
-        add( i_kind = c_follow i_category = 'SU24_WAITING' i_object = CONV #( ls_su24-object )
-             i_name = CONV #( ls_su24-name )
-             i_info = `Not registered for SU24 yet (no USOBHASH): activate the service binding, then run again` ).
+    " the checks themselves are in the app deployer: a test run of it with the whole content
+    CHECK ls_content-catalogs IS NOT INITIAL OR ls_content-apps IS NOT INITIAL OR ls_content-su24 IS NOT INITIAL.
+    find_deployer( c_install ).
+    deployer( EXPORTING is_content = ls_content
+                        i_test     = abap_true
+              IMPORTING et_rows    = DATA(lt_rows)
+                        e_error    = DATA(lv_error) ).
+    IF lv_error IS NOT INITIAL.
+      RETURN.   " step DEPLOYER first, the next round checks the content
+    ENDIF.
+    LOOP AT lt_rows INTO DATA(ls_row).
+      IF ls_row-category = 'CONTENT_ERROR'.
+        CHECK mv_content_error IS INITIAL.   " the kit's own check said it already
+        add( i_kind = c_install i_category = 'CONTENT_ERROR' i_object = ls_row-object i_name = ls_row-obj_name
+             i_info = ls_row-info ).
         CONTINUE.
       ENDIF.
-      SELECT SINGLE @abap_true FROM usobx_c WHERE name = @ls_hash-name AND type = @ls_hash-type
-        INTO @DATA(lv_exists).
-      IF lv_exists = abap_false.
-        add( i_kind = c_install i_category = 'SU24_MISSING' i_object = CONV #( ls_su24-object )
-             i_name = CONV #( ls_su24-name )
-             i_info = |No SU24 default values (hash { ls_hash-name }); { lines( ls_su24-authorizations ) } | &&
-                      |authorization object(s) defined in the deployment descriptor|
-             i_action = 'Create SU24 values (SU24 API)' ).
-      ENDIF.
-      CLEAR lv_exists.
+      add( i_kind     = COND #( WHEN ls_row-follow = abap_true THEN c_follow ELSE c_install )
+           i_category = ls_row-category
+           i_object   = ls_row-object
+           i_name     = ls_row-obj_name
+           i_devclass = COND #( WHEN ls_row-object = 'UIAC' OR ls_row-object = 'UIAD' THEN p_facnac )
+           i_info     = COND string( WHEN ls_row-category = 'LP_CATALOG'
+                                     THEN |{ ls_row-info } (defined in { mv_content_sources })|
+                                     ELSE ls_row-info )
+           i_action   = ls_row-action ).
     ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD deployer.
+    " the app deployer with the content as JSON (SUBMIT, no list); its findings come via memory
+    CLEAR: et_rows, e_error.
+    DATA(lv_prog) = CONV progname( c_deployer ).
+    SELECT SINGLE @abap_true FROM trdir WHERE name = @lv_prog INTO @DATA(lv_exists).
+    IF lv_exists = abap_false.
+      e_error = |Report { c_deployer } missing - see step DEPLOYER|.
+      RETURN.
+    ENDIF.
+    DATA(lv_json) = /ui2/cl_json=>serialize( data        = is_content
+                                             pretty_name = /ui2/cl_json=>pretty_mode-camel_case
+                                             compress    = abap_true ).
+    FREE MEMORY ID c_deployer.
+    TRY.
+        SUBMIT (lv_prog) WITH p_json   = lv_json
+                         WITH p_facnac = p_facnac
+                         WITH p_trkorr = p_trkorr
+                         WITH p_test   = i_test
+                         WITH p_uninst = i_uninst
+                         WITH p_item   = i_item
+                         WITH p_start  = abap_false
+                         WITH p_nodisp = abap_true
+                         AND RETURN.
+      CATCH cx_root INTO DATA(lx_submit).
+        e_error = |{ c_deployer }: { exception_text( lx_submit ) }|.
+        RETURN.
+    ENDTRY.
+    IMPORT rows = et_rows FROM MEMORY ID c_deployer.
+    IF sy-subrc <> 0.
+      e_error = |{ c_deployer } returned no result (older version? see step DEPLOYER)|.
+    ENDIF.
+    FREE MEMORY ID c_deployer.
+  ENDMETHOD.
+
+
+  METHOD deployer_item.
+    " one step of the deployer (LP_CATALOG, LP_APP, SU24_MISSING); a test run says what it would do
+    deployer( EXPORTING is_content = content( )
+                        i_item     = |{ i_category } { i_object } { i_name }|
+                        i_test     = i_test
+              IMPORTING et_rows    = DATA(lt_rows)
+                        e_error    = DATA(lv_error) ).
+    IF lv_error IS NOT INITIAL.
+      r = |ERROR: { lv_error }|.
+      RETURN.
+    ENDIF.
+    READ TABLE lt_rows INTO DATA(ls_row) INDEX 1.
+    r = COND #( WHEN sy-subrc = 0 THEN ls_row-result
+                ELSE `Exists already (nothing to do)` ).
+  ENDMETHOD.
+
+
+  METHOD deployer_state.
+    " empty = the app deployer is installed and equal to its source; else what is wrong
+    DATA(lv_prog) = CONV progname( c_deployer ).
+    DATA lt_local TYPE tt_d_line.
+    READ REPORT lv_prog INTO lt_local.
+    DATA(lv_missing) = xsdbool( sy-subrc <> 0 ).
+    IF p_dplsrc = `-` AND lv_missing = abap_false.
+      RETURN.
+    ENDIF.
+    " the source is needed in both cases: to compare and to install (step DEPLOYER)
+    IF mv_deployer_read = abap_false.
+      mv_deployer_read = abap_true.
+      DATA(lv_url) = COND string( WHEN p_dplsrc IS NOT INITIAL AND p_dplsrc <> `-` THEN p_dplsrc ELSE c_deployer_url ).
+      GET TIME STAMP FIELD DATA(lv_now).
+      lcl_descriptor=>fetch( EXPORTING i_url   = |{ lv_url }{ COND string( WHEN lv_url CS '?' THEN `&` ELSE `?` ) }t={ lv_now }|
+                             IMPORTING e_json  = DATA(lv_source)
+                                       e_error = mv_deployer_error ).
+      IF mv_deployer_error IS NOT INITIAL.
+        " no HTTPS to raw.githubusercontent.com (SSL): the same file via abapGit; repository and branch
+        " from the raw URL https://raw.githubusercontent.com/<owner>/<repository>/<branch>/installer/<file>
+        SPLIT lv_url AT `/` INTO TABLE DATA(lt_part).
+        DATA(lv_git_repo)   = `https://github.com/brandeis-consulting/abap-installation-kit`.
+        DATA(lv_git_branch) = `main`.
+        DATA(lv_git_file)   = `zaik_app_deployer.abap`.
+        IF lines( lt_part ) = 8 AND lt_part[ 3 ] = `raw.githubusercontent.com`.
+          lv_git_repo   = |https://github.com/{ lt_part[ 4 ] }/{ lt_part[ 5 ] }|.
+          lv_git_branch = lt_part[ 6 ].
+          lv_git_file   = lt_part[ 8 ].
+        ENDIF.
+        lcl_descriptor=>fetch_abapgit( EXPORTING i_repo   = lv_git_repo
+                                                 i_branch = lv_git_branch
+                                                 i_file   = lv_git_file
+                                       IMPORTING e_json   = lv_source
+                                                 e_error  = DATA(lv_git_error) ).
+        IF lv_git_error IS INITIAL.
+          CLEAR mv_deployer_error.
+        ELSE.
+          mv_deployer_error = |{ mv_deployer_error } / via abapGit: { lv_git_error }|.
+        ENDIF.
+      ENDIF.
+      REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf IN lv_source WITH cl_abap_char_utilities=>newline.
+      SPLIT lv_source AT cl_abap_char_utilities=>newline INTO TABLE DATA(lt_split).
+      mt_deployer_src = VALUE #( FOR lv_line IN lt_split ( CONV ty_d_line( lv_line ) ) ).
+      WHILE mt_deployer_src IS NOT INITIAL AND mt_deployer_src[ lines( mt_deployer_src ) ] IS INITIAL.
+        DELETE mt_deployer_src INDEX lines( mt_deployer_src ).
+      ENDWHILE.
+      IF mv_deployer_error IS INITIAL AND mt_deployer_src IS INITIAL.
+        mv_deployer_error = `empty file`.
+      ENDIF.
+    ENDIF.
+    IF lv_missing = abap_true.
+      r = `missing`.
+      RETURN.
+    ENDIF.
+    IF mv_deployer_error IS NOT INITIAL.
+      RETURN.   " source not readable: the installed version is used (warning of FIND_DEPLOYER)
+    ENDIF.
+    WHILE lt_local IS NOT INITIAL AND lt_local[ lines( lt_local ) ] IS INITIAL.
+      DELETE lt_local INDEX lines( lt_local ).
+    ENDWHILE.
+    IF lt_local <> mt_deployer_src.
+      r = `differs`.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD find_deployer.
+    " the launchpad and SU24 steps need the app deployer: missing or another version -> step DEPLOYER
+    CHECK NOT line_exists( mt_issues[ category = 'DEPLOYER' ] ).
+    DATA(lv_state) = deployer_state( ).
+    IF mv_deployer_error IS NOT INITIAL AND lv_state IS INITIAL.
+      add( i_kind = i_kind i_category = 'DEPLOYER' i_object = 'PROG' i_name = CONV #( c_deployer ) i_warn = abap_true
+           i_info = |Source of { c_deployer } not readable ({ mv_deployer_error }) - the installed version is used| ).
+      RETURN.
+    ENDIF.
+    CHECK lv_state IS NOT INITIAL.
+    add( i_prio = 1 i_kind = i_kind i_category = 'DEPLOYER' i_object = 'PROG' i_name = CONV #( c_deployer )
+         i_info = COND string( WHEN lv_state = `missing`
+                          THEN |App deployer { c_deployer } missing: the launchpad and SU24 steps follow after it|
+                          ELSE |App deployer { c_deployer } differs from { COND string( WHEN p_dplsrc IS NOT INITIAL
+                                                                                         THEN p_dplsrc ELSE c_deployer_url ) }| )
+         i_action = COND string( WHEN lv_state = `missing` THEN `Create report in $TMP` ELSE `Update report` ) ).
+  ENDMETHOD.
+
+
+  METHOD install_deployer.
+    " the app deployer as a report in $TMP, like the kit: a tool of the development system, not transported
+    DATA(lv_state) = deployer_state( ).
+    IF mv_deployer_error IS NOT INITIAL.
+      r = |ERROR: source of { c_deployer } not readable ({ mv_deployer_error })|.
+      RETURN.
+    ENDIF.
+    IF lv_state IS INITIAL.
+      r = `Up to date`.
+      RETURN.
+    ENDIF.
+    DATA(lv_prog) = CONV progname( c_deployer ).
+    DATA lv_message TYPE string.
+    DATA lv_line    TYPE i.
+    DATA lv_word    TYPE string.
+    " attributes of an executable program (PROGRAM would take those of a not yet existing program)
+    DATA(ls_dir) = VALUE trdir( name = lv_prog subc = '1' fixpt = abap_true uccheck = abap_true ).
+    SYNTAX-CHECK FOR mt_deployer_src MESSAGE lv_message LINE lv_line WORD lv_word DIRECTORY ENTRY ls_dir.
+    IF sy-subrc <> 0.
+      r = |ERROR: source of { c_deployer } has a syntax error in line { lv_line }: { lv_message } - not installed|.
+      RETURN.
+    ENDIF.
+    IF i_test = abap_true.
+      r = |{ COND string( WHEN lv_state = `missing` THEN `Create` ELSE `Update` ) } report { c_deployer } in $TMP | &&
+          |({ lines( mt_deployer_src ) } lines, syntax checked), not transported|.
+      RETURN.
+    ENDIF.
+    IF lv_state = `missing`.
+      CALL FUNCTION 'RS_CORR_INSERT'
+        EXPORTING
+          object          = lv_prog
+          object_class    = 'ABAP'
+          mode            = 'INSERT'
+          global_lock     = abap_true
+          devclass        = '$TMP'
+          master_language = sy-langu
+          suppress_dialog = abap_true
+        EXCEPTIONS
+          OTHERS          = 1.
+      IF sy-subrc <> 0.
+        r = |ERROR: object directory entry for { c_deployer } in $TMP not created (RS_CORR_INSERT rc { sy-subrc })|.
+        RETURN.
+      ENDIF.
+    ENDIF.
+    INSERT REPORT lv_prog FROM mt_deployer_src PROGRAM TYPE '1' FIXED-POINT ARITHMETIC abap_true.
+    IF sy-subrc <> 0.
+      r = |ERROR: INSERT REPORT { c_deployer } rc { sy-subrc }|.
+      RETURN.
+    ENDIF.
+    COMMIT WORK.
+    r = |{ COND string( WHEN lv_state = `missing` THEN `Created` ELSE `Updated` ) } in $TMP ({ lines( mt_deployer_src ) } lines)|.
   ENDMETHOD.
 
 
@@ -3275,117 +3538,6 @@ CLASS lcl_kit IMPLEMENTATION.
     IF lv_last IS NOT INITIAL.
       r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `, ` ) }{ lv_last } ({ lv_count })|.
     ENDIF.
-  ENDMETHOD.
-
-
-  METHOD create_catalog.
-    DATA(ls_content) = content( ).
-    READ TABLE ls_content-catalogs INTO DATA(ls_catalog) WITH KEY id = CONV string( i_name ).
-    IF sy-subrc <> 0.
-      r = `ERROR: not in a deployment descriptor`.
-      RETURN.
-    ENDIF.
-    IF p_facnac IS INITIAL.
-      r = `ERROR: P_FACNAC (package for Fiori and authorization content, Standard ABAP) is empty`.
-      RETURN.
-    ENDIF.
-    IF i_test = abap_true.
-      r = |Create UIAC { i_name } in { p_facnac } (launchpad API), record in { p_trkorr }|.
-      RETURN.
-    ENDIF.
-    SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_exists).
-    IF sy-subrc = 0.
-      r = `Exists (created together with an app)`.
-      RETURN.
-    ENDIF.
-    TRY.
-        " via the factory: only it sets the buffer mode in which the writer takes the package
-        DATA(lo_writer) = cl_sui_tm_api_factory=>get_cat_writer_instance( ).
-        lo_writer->clear_buffer( ).
-        lo_writer->add_new_catalog( VALUE #( id          = ls_catalog-id
-                                             type        = 'CAT'
-                                             title_table = VALUE #( FOR ls_title IN ls_catalog-titles
-                                                                    ( langu = ls_title-langu
-                                                                      title = ls_title-title ) ) ) ).
-        lo_writer->write_to_database( iv_package                  = p_facnac
-                                      iv_transport                = p_trkorr
-                                      iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
-                                      iv_do_data_base_commit      = abap_true ).
-        r = |Created in { p_facnac }, recorded in { p_trkorr }|.
-      CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { exception_text( lx_error ) }|.
-    ENDTRY.
-  ENDMETHOD.
-
-
-  METHOD create_lp_app.
-    DATA(ls_content) = content( ).
-    DATA ls_app TYPE ty_c_app.
-    LOOP AT ls_content-apps INTO DATA(ls_candidate).
-      IF |{ ls_candidate-semantic_object }-{ ls_candidate-action }| = i_name.
-        ls_app = ls_candidate.
-        EXIT.
-      ENDIF.
-    ENDLOOP.
-    IF ls_app IS INITIAL.
-      r = `ERROR: not in a deployment descriptor`.
-      RETURN.
-    ENDIF.
-    IF p_facnac IS INITIAL.
-      r = `ERROR: P_FACNAC (package for Fiori and authorization content, Standard ABAP) is empty`.
-      RETURN.
-    ENDIF.
-    " the catalog first (LP_APP sorts before LP_CATALOG)
-    SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_app-catalog INTO @DATA(lv_catalog).
-    IF sy-subrc <> 0 AND i_test = abap_false.
-      DATA(lv_catalog_result) = create_catalog( i_name = CONV #( ls_app-catalog ) i_test = abap_false ).
-      IF lv_catalog_result CS 'ERROR'.
-        r = |ERROR: catalog { ls_app-catalog }: { lv_catalog_result }|.
-        RETURN.
-      ENDIF.
-    ENDIF.
-    DATA(lv_icf) = |/sap/bc/ui5_ui5/sap/{ to_lower( ls_app-bsp ) }|.
-    IF i_test = abap_true.
-      r = |Create UIAD { ls_app-ui5_app_id } ({ lv_icf }) in { p_facnac } (launchpad API), record in { p_trkorr }|.
-      RETURN.
-    ENDIF.
-    TRY.
-        DATA(lo_writer) = cl_sui_tm_api_factory=>get_writer_instance( ).
-        lo_writer->clear_buffer( ).
-        " stable IDs (same catalog, semantic object and action = same IDs): after an uninstall and a
-        " new installation, business catalogs that reference the app (tile, target mapping) work again
-        DATA(lv_key)     = |{ ls_app-catalog }\|{ ls_app-semantic_object }\|{ ls_app-action }|.
-        DATA(lv_new_id)  = CONV /ui2/ad_mm_app_id( stable_id( lv_key ) ).
-        DATA(lv_tile_id) = CONV /ui2/ad_mm_tile_id( stable_id( |{ lv_key }\|TILE| ) ).
-        lo_writer->add_new_app_ui5(
-          iv_app_id   = lv_new_id
-          is_app_data = VALUE #( cat_id              = ls_app-catalog
-                                 sem_obj             = ls_app-semantic_object
-                                 sem_act             = ls_app-action
-                                 ui5_app_id          = ls_app-ui5_app_id
-                                 icf_path            = lv_icf
-                                 form_factor_desktop = abap_true
-                                 form_factor_tablet  = abap_true
-                                 add_params_allowed  = 'A' )
-          it_tile     = VALUE #( ( tile_id      = lv_tile_id
-                                   default_tile = abap_true
-                                   tile_type    = 'S'
-                                   text_table   = VALUE #( FOR ls_text IN ls_app-texts
-                                                           ( langu         = ls_text-langu
-                                                             tile_title    = ls_text-title
-                                                             tile_subtitle = ls_text-subtitle ) ) ) ) ).
-        lo_writer->write_to_database( iv_package                  = p_facnac
-                                      iv_transport                = p_trkorr
-                                      iv_transport_selection_mode = 'NO_TRANSPORT_SELECTION'
-                                      iv_do_data_base_commit      = abap_true ).
-        SELECT SINGLE app_id FROM sui_tm_mm_app
-          WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
-          INTO @DATA(lv_app_id).
-        r = COND #( WHEN sy-subrc = 0 THEN |Created UIAD { lv_app_id } in { p_facnac }, recorded in { p_trkorr }|
-                    ELSE `ERROR: written, but not found afterwards` ).
-      CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { exception_text( lx_error ) }|.
-    ENDTRY.
   ENDMETHOD.
 
 
@@ -3790,80 +3942,6 @@ CLASS lcl_kit IMPLEMENTATION.
                 WHEN lt_enqueued IS NOT INITIAL THEN `ERROR: user or role locked`
                 WHEN lt_not_existing IS NOT INITIAL THEN `ERROR: user or role does not exist`
                 ELSE |ERROR: not assigned (rc { lv_rc })| ).
-  ENDMETHOD.
-
-
-  METHOD create_su24.
-    DATA(ls_content) = content( ).
-    READ TABLE ls_content-su24 INTO DATA(ls_su24)
-         WITH KEY object = CONV string( i_object ) name = CONV string( i_name ).
-    IF sy-subrc <> 0.
-      r = `ERROR: not in a deployment descriptor`.
-      RETURN.
-    ENDIF.
-    SELECT SINGLE * FROM usobhash
-      WHERE pgmid = 'R3TR' AND object = @i_object AND obj_name = @i_name
-      INTO @DATA(ls_hash).
-    IF sy-subrc <> 0.
-      r = `ERROR: no USOBHASH entry (activate the service binding first)`.
-      RETURN.
-    ENDIF.
-
-    DATA lr_x TYPE REF TO cl_su2x_api=>tt_usobx_c.
-    DATA lr_t TYPE REF TO cl_su2x_api=>tt_usobt_c.
-    CREATE DATA lr_x.
-    CREATE DATA lr_t.
-    DATA(lv_values) = 0.
-    LOOP AT ls_su24-authorizations INTO DATA(ls_auth).
-      INSERT VALUE usobx_c( name = ls_hash-name type = ls_hash-type object = ls_auth-object
-                            okflag = ls_auth-okflag modifier = sy-uname moddate = sy-datum modtime = sy-uzeit )
-             INTO TABLE lr_x->*.
-      LOOP AT ls_auth-fields INTO DATA(ls_field).
-        IF ls_field-values IS INITIAL.
-          INSERT VALUE usobt_c( name = ls_hash-name type = ls_hash-type object = ls_auth-object
-                                field = ls_field-field modifier = sy-uname moddate = sy-datum modtime = sy-uzeit )
-                 INTO TABLE lr_t->*.
-        ENDIF.
-        LOOP AT ls_field-values INTO DATA(lv_value).
-          INSERT VALUE usobt_c( name = ls_hash-name type = ls_hash-type object = ls_auth-object
-                                field = ls_field-field low = lv_value
-                                modifier = sy-uname moddate = sy-datum modtime = sy-uzeit )
-                 INTO TABLE lr_t->*.
-          lv_values += 1.
-        ENDLOOP.
-      ENDLOOP.
-    ENDLOOP.
-    IF i_test = abap_true.
-      r = |Write { lines( lr_x->* ) } object(s), { lv_values } value(s) for hash { ls_hash-name } | &&
-          |(SU24 API), record in { p_trkorr }|.
-      RETURN.
-    ENDIF.
-
-    TRY.
-        DATA(lo_api) = NEW cl_su2x_api( id_silent = abap_true id_trkorr_su24 = p_trkorr ).
-        DATA(lt_appl) = VALUE usobkey_t( ( name = ls_hash-name type = ls_hash-type ) ).
-        " the merge mode returns 'wrong call' (64) also on success - the result is the log and
-        " the database afterwards
-        lo_api->su24_set_data_buf( it_appl      = lt_appl
-                                   ir_t_usobx_c = lr_x
-                                   ir_t_usobt_c = lr_t ).
-        DATA lt_log TYPE bapiret2_t.
-        DATA(lv_rc) = lo_api->su2x_write_buffer_to_db( EXPORTING id_trkorr = p_trkorr
-                                                                 id_area   = 'SU24'
-                                                       IMPORTING et_log    = lt_log ).
-        COMMIT WORK.
-        DATA(lv_messages) = ``.
-        LOOP AT lt_log INTO DATA(ls_log) WHERE type CA 'EAX'.
-          lv_messages = |{ lv_messages } { ls_log-message }|.
-        ENDLOOP.
-        SELECT SINGLE @abap_true FROM usobx_c WHERE name = @ls_hash-name AND type = @ls_hash-type
-          INTO @DATA(lv_written).
-        r = COND #( WHEN lv_written = abap_true
-                      THEN |Written: { lines( lr_x->* ) } object(s), { lv_values } value(s), recorded in { p_trkorr }|
-                    ELSE |ERROR: SU24 API returned { lv_rc }:{ lv_messages }| ).
-      CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { lx_error->get_text( ) }|.
-    ENDTRY.
   ENDMETHOD.
 
 
@@ -5995,12 +6073,11 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = set_language_version( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'WORKLIST'.
         lv_result = delete_worklist( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'LP_CATALOG'.
-        lv_result = create_catalog( i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'LP_APP'.
-        lv_result = create_lp_app( i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'SU24_MISSING'.
-        lv_result = create_su24( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'DEPLOYER'.
+        lv_result = install_deployer( i_test ).
+      WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING'.
+        lv_result = deployer_item( i_category = cs_issue-category i_object = cs_issue-object
+                                   i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'UNINST_LP'.
         lv_result = delete_lp( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'BASIS_ROLE'.
@@ -6115,6 +6192,7 @@ CLASS lcl_kit IMPLEMENTATION.
         add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LP' i_object = 'DEVC' i_name = lv_name
              i_info = |{ ls_repo-name }: { lv_launchpad } - deleted before the repository|
              i_action = 'Delete launchpad content (API)' ).
+        find_deployer( c_uninst ).
         content_of( EXPORTING i_root = ls_repo-package IMPORTING es_content = DATA(ls_lp_content) ).
         LOOP AT ls_lp_content-catalogs INTO DATA(ls_lp_catalog).
           DATA(lv_lp_refs) = catalog_references( i_catalog = ls_lp_catalog-id i_broken = abap_false ).
@@ -6184,6 +6262,7 @@ CLASS lcl_kit IMPLEMENTATION.
       add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LP' i_object = 'DEVC' i_name = CONV #( p_all )
            i_info = |Root tree: { lv_root_launchpad } - deleted before the rest|
            i_action = 'Delete launchpad content (API)' ).
+      find_deployer( c_uninst ).
       RETURN.
     ENDIF.
     " authorization objects kept for roles (UNINST_AUTH_KEPT) stay with their packages
