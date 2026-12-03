@@ -234,6 +234,25 @@ try {
   // 10. bad input
   r = await call('write_objects', { repo: path.join(tmp, 'nope'), objects: [] });
   ok(r.isError && /no \.abapgit\.xml/.test(r.text), 'write_objects: wrong repo path is an error', r.text);
+  r = await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_ALIAS', package: 'ZSMOKE_APP', description: 'Alias', extensible: 'not extensible', deliveryClass: 'A',
+    fields: [{ name: 'client', key: true, type: 'abap.clnt' }, { name: 'id', key: true, type: 'abap.char(10)' }] }] });
+  ok(!r.isError && /"extensible" read as "enhancementCategory"/.test(r.text), 'write_objects: alias key + loose enum value accepted with warning', r.text);
+  r = await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_ALIAS', enhancement: 'x' }] });
+  ok(r.isError && /did you mean "enhancementCategory"/.test(r.text), 'write_objects: unknown key gets a hint', r.text);
+  await call('write_objects', { repo, objects: [{ type: 'TABL', name: 'ZSMOKE_ALIAS', delete: true }] });
+  r = await call('write_objects', { repo, package: 'ZSMOKE_APP', objects: [{ type: 'DDLS', name: 'ZI_SMOKE_DEF',
+    source: "@EndUserText.label: 'Default label'\ndefine view entity ZI_Smoke_Def as select from zsmoke_root { key uuid as Uuid }" }] });
+  ok(!r.isError && /created DDLS:ZI_SMOKE_DEF/.test(r.text), 'write_objects: package from "package" argument', r.text);
+  r = await call('read_objects', { repo, objects: ['DDLS:ZI_SMOKE_DEF'] });
+  ok(/"description":"Default label"/.test(r.text) && /"package":"ZSMOKE_APP"/.test(r.text), 'write_objects: description from @EndUserText.label', r.text);
+  await call('write_objects', { repo, objects: [{ type: 'DDLS', name: 'ZI_SMOKE_DEF', delete: true }] });
+  r = await call('info', { repo: path.join(repo, 'src') });
+  ok(!r.isError && /folder logic/.test(r.text), 'info: subfolder of the repo finds the repo root', r.text);
+  if (process.platform === 'win32') {
+    const msys = repo.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`);
+    r = await call('info', { repo: msys });
+    ok(!r.isError && /folder logic/.test(r.text), `info: Git Bash path ${msys} works`, r.text);
+  }
   r = await call('read_objects', { repo });
   ok(r.isError && /"objects" \(array\) is required/.test(r.text), 'read_objects: missing argument is an error', r.text);
 } catch (e) {

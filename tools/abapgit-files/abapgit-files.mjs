@@ -939,6 +939,9 @@ const mapIn = (map, v, what, c) => {
   if (v === null || v === '') return null;
   if (Object.hasOwn(map, v)) return map[v];
   if (Object.values(map).includes(String(v))) return String(v);
+  const loose = (x) => String(x).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const k = Object.keys(map).find((x) => loose(x) === loose(v));
+  if (k) return map[k];
   return fail(`${c.type} ${c.name}: unknown ${what} "${v}" (${Object.keys(map).join(', ')} or the raw value)`);
 };
 const mapOut = (map, raw) => Object.keys(map).find((k) => map[k] === raw) ?? raw;
@@ -1389,15 +1392,31 @@ const KNOWN_KEYS = new Set(['type', 'name', 'package', 'description', 'descripti
   'fields', 'tableCategory', 'deliveryClass', 'dataMaintenance', 'enhancementCategory', 'dataClass', 'authorizationGroup',
   'serviceDefinition', 'bindingType', 'serviceVersion', 'published']);
 
+// Words agents use for a key that has another name here. Unambiguous ones are taken over
+// with a warning (saves a round trip); the others only produce a hint in the error.
+const KEY_ALIASES = { extensible: 'enhancementCategory', extensibility: 'enhancementCategory',
+  version: 'serviceVersion', binding: 'bindingType', columns: 'fields', ddlSource: 'source' };
+const KEY_HINTS = { ...KEY_ALIASES, enhancement: 'enhancementCategory', text: 'description' };
+
 function serializeObject(repo, o, { dryRun = false, abapLanguageVersion: defaultLv } = {}) {
   if (!isObj(o)) fail('each object must be a JSON object');
   const type = String(o.type || fail('object without "type"')).toUpperCase();
   const name = String(o.name || fail('object without "name"')).toUpperCase();
   const h = handlerFor(type);
-  for (const k of Object.keys(o)) {
-    if (!KNOWN_KEYS.has(k) && !(k in h.sources)) fail(`${type} ${name}: unknown key "${k}" (supported: ${[...KNOWN_KEYS, ...Object.keys(h.sources)].join(', ')})`);
+  const aliased = [];
+  for (const [a, k] of Object.entries(KEY_ALIASES)) {
+    if (a in o && !(k in o) && (KNOWN_KEYS.has(k) || k in h.sources) && !KNOWN_KEYS.has(a) && !(a in h.sources)) {
+      o = { ...o, [k]: o[a] }; delete o[a]; aliased.push(`"${a}" read as "${k}"`);
+    }
   }
-  const res = { object: `${type}:${name}`, written: [], deleted: [], warnings: [] };
+  for (const k of Object.keys(o)) {
+    if (!KNOWN_KEYS.has(k) && !(k in h.sources)) {
+      const all = [...KNOWN_KEYS, ...Object.keys(h.sources)];
+      const hint = KEY_HINTS[k] || all.find((x) => x.toLowerCase().includes(k.toLowerCase()) || k.toLowerCase().includes(x.toLowerCase()));
+      fail(`${type} ${name}: unknown key "${k}"${hint ? ` - did you mean "${hint}"?` : ''} (supported: ${all.join(', ')})`);
+    }
+  }
+  const res = { object: `${type}:${name}`, written: [], deleted: [], warnings: [...aliased] };
   let existing = repo.get(type, name);
 
   if (o.delete) {

@@ -17,7 +17,7 @@ import {
   UserError, Repo, serializeObject, deserializeObject, stripCdsComments, WRITTEN,
 } from './abapgit-files.mjs';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 // Shown to the agent once per session (MCP "instructions").
 const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Workflow: info (layout, packages) -> '
@@ -31,7 +31,7 @@ const INSTRUCTIONS = 'Off-stack ABAP in a local abapGit clone, no SAP access. Wo
 // ---------------------------------------------------------------------------
 
 const S = { type: 'string' };
-const REPO = { type: 'string', description: 'Local repo root (has .abapgit.xml)' };
+const REPO = { type: 'string', description: 'Local repo root (has .abapgit.xml); Windows, POSIX or Git Bash path' };
 
 const TOOLS = [
   {
@@ -41,17 +41,23 @@ const TOOLS = [
   },
   {
     name: 'write_objects',
-    description: 'Create/update ABAP objects as abapGit files. Object keys: type,name,package,description,source; '
-      + 'CLAS +testclasses,localsImp,localsDef; TABL fields[{name,key,type (data element|abap.char(10)),reference (curr/quan only)}|{include,group}]; '
-      + 'SRVB serviceDefinition,bindingType; DTEL domain|dataType+length,labels; DOMA dataType,length,values; '
-      + 'MSAG messages; delete:true; edits[{old,new,key?}] instead of source for small changes (old exactly once). '
-      + 'Omitted keys keep existing values. Language version comes from the package: omit it.',
+    description: 'Create/update ABAP objects as abapGit files. Complete format, no need to read examples. '
+      + 'All: type,name,package (default: see "package"),description (default for sources: @EndUserText.label); source for DDLS,DCLS,BDEF,SRVD,DDLX,CLAS,INTF,PROG,FUGR. '
+      + 'CLAS +testclasses,localsImp,localsDef. '
+      + 'TABL fields[{name,key?,notNull?,type (data element|abap.char(10)|abap.dats|abap.int1...),reference (curr/quan only)}|{include,group}], '
+      + 'optional deliveryClass (A default),enhancementCategory (notExtensible default|notClassified|characterLike|characterLikeOrNumeric|any),'
+      + 'dataMaintenance (restricted default|allowed|notAllowed|display),tableCategory (transparent default|structure). '
+      + 'SRVB serviceDefinition, optional bindingType (odataV4Ui default|odataV4WebApi|odataV2Ui|odataV2WebApi),serviceVersion (1 default),published (true default). '
+      + 'DTEL domain|dataType+length,labels; DOMA dataType,length,values; MSAG messages. '
+      + 'delete:true; edits[{old,new,key?}] instead of source for small changes (old exactly once). '
+      + 'Omitted keys keep existing values (defaults for new objects). Language version comes from the package: omit it.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: REPO,
         objects: { type: 'array', items: { type: 'object' } },
         packages: { type: 'array', items: { type: 'object' }, description: 'New packages first: [{name,description,parent}]' },
+        package: { type: 'string', description: 'Default package for new objects without "package" (else: the only new package of this call)' },
         commit: { type: 'string', description: 'Commit message: commit + push the written folders if no error/problem' },
       },
       required: ['repo', 'objects'],
@@ -114,6 +120,32 @@ function descriptorRepoPackage(root) {
   const hit = repos.find((r) => origin && norm(r?.url) === origin) || (repos.length === 1 ? repos[0] : null);
   return hit?.package ? String(hit.package).toUpperCase() : null;
 }
+
+// Repo path as the caller wrote it: Windows, POSIX, or Git Bash/MSYS (/c/..., /tmp/...).
+// Walks up to the folder with .abapgit.xml, so a subfolder of the repo works too.
+function repoRoot(args, { gitRoot = false } = {}) {
+  const raw = need(args, 'repo', 'string').trim();
+  const cands = [raw];
+  if (process.platform === 'win32' && raw.startsWith('/')) {
+    const m = raw.match(/^\/([a-zA-Z])(\/.*)?$/);
+    if (m) cands.push(`${m[1]}:${m[2] || '/'}`);
+    if (/^\/tmp(\/|$)/.test(raw)) cands.push(path.join(os.tmpdir(), raw.slice(4)));
+    const cp = spawnSync('cygpath', ['-w', raw], { encoding: 'utf8' });
+    if (cp.status === 0 && cp.stdout.trim()) cands.push(cp.stdout.trim());
+  }
+  const marker = gitRoot ? '.git' : '.abapgit.xml';
+  for (const c of cands) {
+    let d = path.resolve(c);
+    if (!fs.existsSync(d)) continue;
+    for (;;) {
+      if (fs.existsSync(path.join(d, marker))) return d;
+      const up = path.dirname(d);
+      if (up === d) break;
+      d = up;
+    }
+  }
+  throw new UserError(`no ${marker} in ${raw} or above${cands.length > 1 ? ` (also tried ${cands.slice(1).join(', ')})` : ''}`);
+}
 function openRepo(root) {
   const probe = new Repo(root, { rootPackage: '$ROOT' });
   if (probe.folderLogic !== 'FULL') return new Repo(root);
@@ -161,8 +193,23 @@ const QUIET = [/^no \.baseinfo written/];
 // write_objects
 // ---------------------------------------------------------------------------
 
+// Fill what a new object can derive: package (default package of the call) and description
+// (@EndUserText.label of its source). Existing objects keep their values anyway.
+function withDefaults(repo, o, defaultPkg) {
+  if (!o || typeof o !== 'object' || o.delete || o.type === undefined || o.name === undefined) return o;
+  const type = String(o.type).toUpperCase();
+  if (type === 'DEVC' || repo.get(type, String(o.name).toUpperCase())) return o;
+  const add = {};
+  if (o.package === undefined && defaultPkg) add.package = defaultPkg;
+  if (o.description === undefined && typeof o.source === 'string') {
+    const m = o.source.match(/@EndUserText\.label\s*:\s*'((?:[^'\\]|'')*)'/);
+    if (m) add.description = m[1].replace(/''/g, "'");
+  }
+  return Object.keys(add).length ? { ...o, ...add } : o;
+}
+
 function writeObjects(args) {
-  const repo = openRepo(need(args, 'repo', 'string'));
+  const repo = openRepo(repoRoot(args));
   const objects = need(args, 'objects', 'array');
   const pkgs = (args.packages || []).map((p) => (typeof p === 'string' ? { name: p } : p)).map((p) => {
     const o = { type: 'DEVC', name: p.name };
@@ -174,12 +221,15 @@ function writeObjects(args) {
   // must exist before its child, so keep the given order for DEVC objects)
   const all = [...pkgs, ...objects];
   const list = [...all.filter((o) => String(o?.type).toUpperCase() === 'DEVC'), ...all.filter((o) => String(o?.type).toUpperCase() !== 'DEVC')];
+  // Package for new objects without one: "package" argument, else the only new package.
+  const defaultPkg = args.package ? String(args.package).toUpperCase() : (pkgs.length === 1 ? String(pkgs[0].name).toUpperCase() : undefined);
   const lines = [];
   let errors = 0; const count = {}; const touched = [];
   for (let o of list) {
     const id = `${String(o?.type ?? '?').toUpperCase()}:${String(o?.name ?? '?').toUpperCase()}`;
     try {
       if (o?.edits !== undefined) o = applyEdits(repo, o, id);
+      o = withDefaults(repo, o, defaultPkg);
       const r = serializeObject(repo, o, {});
       repo.scan();
       if (r.action !== 'deleted') touched.push(id);
@@ -244,7 +294,7 @@ function applyEdits(repo, o, id) {
 // ---------------------------------------------------------------------------
 
 function info(args) {
-  const repo = openRepo(need(args, 'repo', 'string'));
+  const repo = openRepo(repoRoot(args));
   const count = new Map();
   for (const o of repo.objects.values()) if (o.type !== 'DEVC') count.set(o.dir, (count.get(o.dir) || 0) + 1);
   const lv = (p) => repo.descriptorPackages.get(p)?.languageVersion;
@@ -266,7 +316,7 @@ function info(args) {
 // ---------------------------------------------------------------------------
 
 function readObjects(args) {
-  const repo = openRepo(need(args, 'repo', 'string'));
+  const repo = openRepo(repoRoot(args));
   const specs = need(args, 'objects', 'array');
   const out = []; const missing = [];
   for (const spec of specs) {
@@ -335,7 +385,7 @@ function siblingNames(root) {
 }
 
 function check(args) {
-  const repo = openRepo(need(args, 'repo', 'string'));
+  const repo = openRepo(repoRoot(args));
   let scope = [...repo.objects.values()];
   if (args.package) {
     const dir = repo.pkgDirs.get(String(args.package).toUpperCase());
@@ -444,7 +494,7 @@ function git(cwd, args, input) {
 }
 
 function commitPush(args) {
-  const root = path.resolve(need(args, 'repo', 'string'));
+  const root = repoRoot(args, { gitRoot: true });
   const message = need(args, 'message', 'string');
   if (!fs.existsSync(path.join(root, '.git'))) throw new UserError(`${root} is not a git repo root`);
   let paths = args.paths;
