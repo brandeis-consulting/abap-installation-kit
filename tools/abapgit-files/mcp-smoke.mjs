@@ -212,7 +212,7 @@ try {
     schemaVersion: 1, rootPackage: 'ZSMOKE',
     packages: [{ name: 'ZSMOKE_INST', parent: 'ZSMOKE', languageVersion: 'abapCloud' },
       { name: 'ZSMOKE_APP', parent: 'ZSMOKE_INST', languageVersion: 'abapCloud' },
-      { name: 'ZSMOKE_B', parent: 'ZSMOKE_INST', languageVersion: 'abapCloud' }],
+      { name: 'ZSMOKE_B', parent: 'ZSMOKE_INST', languageVersion: 'abapCloud', description: 'Smoke B (descriptor)' }],
     repositories: [{ name: 'Smoke', url: 'https://example.invalid/smoke', package: 'ZSMOKE_INST' }],
   }));
   r = await call('info', { repo });
@@ -221,6 +221,7 @@ try {
   r = await call('write_objects', { repo, packages: [{ name: 'ZSMOKE_B', description: 'Smoke B', parent: 'ZSMOKE_INST' }], objects: [
     { type: 'SRVB', name: 'ZUI_SMOKE_B_O4', package: 'ZSMOKE_B', description: 'Smoke B', serviceDefinition: 'ZUI_SMOKE', bindingType: 'ODATA_V4_UI' }] });
   ok(!r.isError && /created DEVC:ZSMOKE_B src\/zsmoke_b\//.test(r.text) && /created SRVB:ZUI_SMOKE_B_O4/.test(r.text), 'package under the repository package; bindingType spelling ODATA_V4_UI accepted', r.text);
+  ok(r.text.includes(`replaced by the installation descriptor's "Smoke B (descriptor)"`) && fs.readFileSync(file('zsmoke_b', 'package.devc.xml'), 'utf8').includes('<CTEXT>Smoke B (descriptor)</CTEXT>'), 'package short text taken from the descriptor (abapGit would reset the package otherwise)', r.text);
 
   // 10. bad input
   r = await call('write_objects', { repo: path.join(tmp, 'nope'), objects: [] });

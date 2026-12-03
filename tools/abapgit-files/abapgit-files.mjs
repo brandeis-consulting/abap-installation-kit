@@ -298,7 +298,7 @@ class Repo {
     try { d = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')); } catch (e) { fail(`invalid descriptor ${f}: ${e.message}`); }
     this.descriptorFile = f;
     for (const p of Array.isArray(d?.packages) ? d.packages : []) {
-      if (p?.name) this.descriptorPackages.set(String(p.name).toUpperCase(), { parent: p.parent ? String(p.parent).toUpperCase() : null, languageVersion: p.languageVersion });
+      if (p?.name) this.descriptorPackages.set(String(p.name).toUpperCase(), { parent: p.parent ? String(p.parent).toUpperCase() : null, languageVersion: p.languageVersion, description: p.description });
     }
   }
 
@@ -1410,6 +1410,14 @@ function serializeObject(repo, o, { dryRun = false, abapLanguageVersion: default
   // Target folder
   let dir; let prefix;
   if (type === 'DEVC') {
+    // The short text must equal the descriptor's: the installer creates the package with the
+    // descriptor text, and abapGit re-deserializes a package.devc.xml that differs - which
+    // resets parent, software component and language version of the package in the system.
+    const descText = repo.descriptorPackages.get(name)?.description;
+    if (descText && o.description !== descText) {
+      if (o.description !== undefined) res.warnings.push(`description "${o.description}" replaced by the installation descriptor's "${descText}" (must match)`);
+      o = { ...o, description: descText };
+    }
     if (existing) dir = existing.dir;
     else if (name === repo.rootPackage) dir = repo.srcRoot;
     else {
