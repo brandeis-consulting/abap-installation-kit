@@ -111,8 +111,8 @@
 *&                sees it as missing - clear the flag
 *&  (P_UNINST)    uninstall instead: repositories in reverse order, one
 *&                step per round - UNINST_LP launchpad content and SU24
-*&                values of the repository (and with P_BASIS the kit's
-*&                role) first, then
+*&                values of the repository (with P_BASIS also the steps
+*&                My user and Basis of the app deployer) first, then
 *&                UNINST_OBJ abapGit purge (rest via the
 *&                delete passes, ghosts incl. APIS/AUTH removed), UNINST_PKG
 *&                empty packages bottom-up (TADIR deletion flags of the open
@@ -167,8 +167,11 @@
 *& jobCatalogs (per application job catalog); productive code does not
 *& depend on the kit. Checking, creating and deleting this content is done by the app
 *& deployer ZAIK_APP_DEPLOYER (installer/zaik_app_deployer.abap, $TMP
-*& like the kit; usable alone for one app without Git). The kit installs
-*& it itself (step DEPLOYER) and calls it with the content as JSON.
+*& like the kit; a stand-alone tool, usable without the kit). The kit
+*& installs it itself (step DEPLOYER) and calls it with the content as
+*& JSON, the packages, requests and - with P_BASIS - role, business
+*& catalog and user; its findings appear in the kit's list. Its steps,
+*& parameters and authorizations: header of the deployer and README.
 *&
 *& Git problems (caused by partial or failed pulls):
 *&  ORPHAN_TADIR  TADIR entry without object (SMIM without MIME folder,
@@ -212,17 +215,24 @@
 *&                and abapGit registration (CRITICAL, abapGit API, in
 *&                P_TRKORR); only a hint while objects outside ZAIK still
 *&                use it (BAdI implementations, references to ZIF_AIK_*)
-*& Basis steps (optional: P_BASIS, in dialog asked at the start - on
-*& uninstall the question is whether the kit's role goes as well):
-*&  BASIS_ROLE    role P_ROLE with the technical catalog(s), SU24
-*&                authorizations and generated profile (PFCG APIs)
-*&  BASIS_USER    P_ROLE assigned to P_USER (added, others stay)
-*&  BASIS_BCAT    business catalog P_BCAT references all apps of the
+*& Basis steps (optional: P_BASIS, SUBMIT only): the app deployer runs
+*& its steps Basis and My user as well (uninstall: UNINST_LP reverses
+*& them - assignment, the role if the deployer or the kit created it,
+*& the references of the apps in P_BCAT):
+*&  ROLE_UPDATE   role P_ROLE with the technical catalog(s), SU24
+*&                authorizations and generated profile (PFCG APIs,
+*&                recorded in P_RLTRK)
+*&  ROLE_WAITING  the technical catalog does not exist yet (hint)
+*&  ROLE_FOREIGN  P_ROLE exists but neither the deployer nor the kit
+*&                created it: never changed, assigned or deleted
+*&  BCAT_UPDATE   business catalog P_BCAT references all apps of the
 *&                technical catalog(s) - LOCAL: customizing of this
 *&                client, not transported (repeat in every client)
-*&  BASIS_BCAT_FGN P_BCAT is cross-client (configuration): not changed
-*&  BASIS_FOREIGN P_ROLE exists but was not created by the kit: never
-*&                changed, assigned or deleted (role administration)
+*&  BCAT_FOREIGN  P_BCAT is cross-client (configuration): not changed
+*&  USER_ASSIGN   P_ROLE assigned to P_USER (added, others stay)
+*&  USER_WAITING  the role does not exist yet (hint)
+*&  NO_AUTH       the user lacks authorizations of SAP's APIs for a
+*&                step of the deployer: step skipped (hint)
 *& Project-specific hint (ABAP-PRC):
 *&  USER_NO_MAIL  the user running the kit has no mail address
 *& Tool (P_WL):
@@ -351,8 +361,9 @@ PARAMETERS p_fac TYPE devclass NO-DISPLAY.
 PARAMETERS p_facnac TYPE devclass NO-DISPLAY.
 SELECT-OPTIONS s_root FOR tdevc-devclass NO INTERVALS NO-DISPLAY.
 SELECT-OPTIONS s_pref FOR tadir-obj_name NO INTERVALS NO-DISPLAY.
-" Basis steps (optional, usually the role administration does them): BASIS_ROLE, BASIS_USER, BASIS_BCAT;
-" business catalog: proposal of the descriptor, empty = none, local in this client only
+" Basis steps (optional, usually the role administration does them): passed to the app deployer, its
+" steps Basis (role, business catalog - local in this client only) and My user; role and business
+" catalog: proposals of the descriptor, empty = none
 PARAMETERS p_basis TYPE abap_bool NO-DISPLAY.
 PARAMETERS p_user TYPE xubname DEFAULT sy-uname NO-DISPLAY.
 PARAMETERS p_role TYPE agr_name NO-DISPLAY.
@@ -995,8 +1006,7 @@ CLASS lcl_kit DEFINITION FINAL.
                        EXPORTING es_content TYPE ty_content
                                  e_sources  TYPE string
                                  e_error    TYPE string.
-    " uninstall: launchpad content and the kit's role of a repository, before its purge
-    METHODS role_by_kit RETURNING VALUE(r) TYPE abap_bool.
+    " uninstall: launchpad content and SU24 values of a repository, before its purge
     METHODS lp_leftovers IMPORTING i_package TYPE devclass RETURNING VALUE(r) TYPE string.
     " SU24 applications (USOBHASH name) of the content of a package tree that have SU24 values
     METHODS su24_leftovers IMPORTING i_package TYPE devclass RETURNING VALUE(rt) TYPE usobkey_t.
@@ -1007,7 +1017,6 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS delete_lp IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS find_content.
     METHODS refresh_caches RETURNING VALUE(r) TYPE string.
-    METHODS stable_id IMPORTING i_key TYPE string RETURNING VALUE(r) TYPE string.
     METHODS catalog_references IMPORTING i_catalog TYPE string i_broken TYPE abap_bool
                                RETURNING VALUE(r) TYPE string.
     " app deployer (report ZAIK_APP_DEPLOYER, $TMP like the kit): checks, creates and deletes launchpad
@@ -1043,15 +1052,6 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS find_deployer IMPORTING i_kind TYPE string.
     METHODS install_deployer IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS exception_text IMPORTING ix TYPE REF TO cx_root RETURNING VALUE(r) TYPE string.
-    " Basis steps (P_BASIS): role with the technical catalogs, profile, assignment to P_USER
-    METHODS find_basis.
-    METHODS create_role IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
-    METHODS assign_role IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
-    " business catalog P_BCAT (customizing of this client, not transported)
-    METHODS find_bcat.
-    METHODS fill_bcat IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
-    METHODS role_missing_catalogs RETURNING VALUE(rt) TYPE string_table.
-    METHODS return_errors IMPORTING it_return TYPE bapirettab RETURNING VALUE(r) TYPE string.
     METHODS user_has IMPORTING i_user   TYPE xubname
                                i_object TYPE ust12-objct
                                i_field1 TYPE ust12-field OPTIONAL
@@ -1394,10 +1394,11 @@ CLASS lcl_kit IMPLEMENTATION.
                   `all objects in the registered repositories (abapGit file list), read again every round. ` &&
                   `Patterns (e.g. ZPRC*) only to override.`.
       WHEN 'P_BASIS'.
-        lv_what = `Basis steps, usually done by the role administration: creates or extends the role with the ` &&
-                  `technical catalog(s) and the SU24 authorizations, generates the profile, assigns the role ` &&
-                  `to the user and fills the business catalog (customizing of this client). Uninstall: deletes ` &&
-                  `the role if the kit created it. SUBMIT only.`.
+        lv_what = `Basis steps, usually done by the role administration - run by the app deployer (its steps ` &&
+                  `Basis and My user): creates or extends the role with the technical catalog(s) and the SU24 ` &&
+                  `authorizations, generates the profile, fills the business catalog (customizing of this client) ` &&
+                  `and assigns the role to the user. Uninstall: removes the assignment and the references of the ` &&
+                  `apps in the business catalog, deletes the role if the deployer or the kit created it. SUBMIT only.`.
         lv_critical = `Changes authorizations of users.`.
         lv_reversible = `In PFCG/SU01 and the Launchpad Content Manager.`.
         lv_transport = `Role: in the customizing request for the role, if given. Business catalog: NOT ` &&
@@ -1406,13 +1407,15 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_what = `User whose authorizations for the apps are checked (APP_AUTH, read only) and who gets the role ` &&
                   `with the Basis steps.`.
       WHEN 'P_ROLE'.
-        lv_what = `Role of the Basis steps (proposal of the installation descriptor). Empty = no role step. A role ` &&
-                  `the kit did not create is never changed, assigned or deleted.`.
+        lv_what = `Role of the Basis steps (proposal of the installation descriptor), no package. Empty = no role ` &&
+                  `and no assignment. A role neither the deployer nor the kit created is never changed, assigned or ` &&
+                  `deleted.`.
       WHEN 'P_BCAT'.
         lv_what = `Business catalog of the Basis steps (proposal of the installation descriptor), customizing of ` &&
-                  `this client. Empty = no business catalog step.`.
+                  `this client: no package, no request. Empty = no business catalog step.`.
       WHEN 'P_RLTRK'.
-        lv_what = `Customizing request in which the role of the Basis steps is recorded; empty = not recorded.`.
+        lv_what = `Customizing request in which the role of the Basis steps is recorded (roles have no package); ` &&
+                  `empty = not recorded.`.
       WHEN 'P_TARGET'.
         lv_what = `Package for objects without valid package (NO_PACKAGE); empty = no repair offered.`.
         lv_reversible = `Assign the objects back.`.
@@ -1908,7 +1911,6 @@ CLASS lcl_kit IMPLEMENTATION.
       find_g4ba_not_published( ).
       find_su24_empty( ).
       find_content( ).
-      IF p_basis = abap_true. find_basis( ). find_bcat( ). ENDIF.
       find_app_auth( ).
       IF p_wl = abap_true. find_to_worklist( ). ENDIF.
       find_user_mail( ).
@@ -2270,7 +2272,8 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'DEPLOYER'       THEN `Creates or updates the app deployer ZAIK_APP_DEPLOYER (INSERT REPORT, after a syntax check) ` &&
                                  `as a report in $TMP from installer/zaik_app_deployer.abap of the kit's repository (branch ` &&
                                  `main, or P_DPLSRC). Like the kit it is a tool of the development system: not transported, ` &&
-                                 `nothing depends on it. The launchpad and SU24 steps (LP_*, SU24_*, UNINST_LP) run in it. ` &&
+                                 `nothing depends on it. The launchpad and SU24 steps (LP_*, SU24_*, UNINST_LP) run in it, with ` &&
+                                 `P_BASIS also role, business catalog and assignment (ROLE_*, BCAT_*, USER_*). ` &&
                                  `Not touched by an uninstall. Reversible: delete the report.`
       WHEN 'LP_CATALOG'     THEN `Via the app deployer (ZAIK_APP_DEPLOYER): ` &&
                                  `creates the technical catalog (UIAC) with SAP's launchpad API CL_SUI_TM_CAT_WRITER ` &&
@@ -2298,7 +2301,8 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `or target mappings of the technical catalog that no longer exist - after an uninstall ` &&
                                  `and a new installation of apps that an older kit had created with random IDs (today ` &&
                                  `the IDs are stable), or after apps were changed by hand. The kit repairs only the ` &&
-                                 `business catalog P_BCAT of this client (Basis step BASIS_BCAT, local); for the others ` &&
+                                 `business catalog P_BCAT of this client (P_BASIS: BCAT_UPDATE of the app deployer, ` &&
+                                 `local); for the others ` &&
                                  `in the Launchpad Content Manager remove the broken references and add the apps of the ` &&
                                  `technical catalog again.`
       WHEN 'UNINST_LP_REF'  THEN `Hint only (uninstall): business catalogs reference apps of this technical catalog. The ` &&
@@ -2328,13 +2332,14 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `except by a new installation from the Git history of abap-installation-kit.`
       WHEN 'UNINST_LP'      THEN `CRITICAL (uninstall): deletes the launchpad apps that the installation descriptor ` &&
                                  `defines for the repository and the catalogs only they use (SAP launchpad API, recorded in ` &&
-                                 `P_TRKORR) and - with P_BASIS ` &&
-                                 `- the role P_ROLE if the kit created it (comment line), incl. user assignments and ` &&
-                                 `profile (PFCG), and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
+                                 `P_TRKORR) and the SU24 values of its applications (SU24 API CL_SU2X_API, recorded ` &&
                                  `in P_TRKORR; otherwise they keep its authorization objects alive). Runs before the purge ` &&
                                  `because the service bindings and job catalogs that tie the content to the ` &&
                                  `repository go with it. Apps, SU24 values and catalogs are deleted ` &&
-                                 `by the app deployer (ZAIK_APP_DEPLOYER). Reversible: new installation.`
+                                 `by the app deployer (ZAIK_APP_DEPLOYER). With P_BASIS the deployer first removes the ` &&
+                                 `assignment of P_ROLE to P_USER, the references of the apps in the business catalog ` &&
+                                 `P_BCAT (local) and the role P_ROLE if the deployer or the kit created it (comment ` &&
+                                 `line; PFCG API, recorded in P_RLTRK). Reversible: new installation.`
       WHEN 'VERIFY_UNIT'    THEN `Check after a real installation (P_VERIFY): ABAP Unit tests of the repository with ` &&
                                  `risk level harmless (SAP API CL_AUCV_TASK). A failed test is an error. Changes nothing; ` &&
                                  `details in ADT or SE80 (run the unit tests of the package).`
@@ -2345,29 +2350,41 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'UNINST_AUTH_KEPT' THEN `Hint only (uninstall): these authorization objects of the repository stay because a ` &&
                                  `role or SU24 values outside the repositories use them - deleting them would break those ` &&
                                  `roles. They go with the next uninstall once the roles no longer use them (PFCG; the ` &&
-                                 `kit's own role P_ROLE with P_BASIS / Yes at the start). A new installation takes them over.`
-      WHEN 'BASIS_FOREIGN'  THEN `Hint only: a role with the name P_ROLE exists that the kit did not create (no comment ` &&
-                                 `line of the kit). The kit neither changes, assigns nor deletes it - the role ` &&
-                                 `administration adds the listed technical catalog(s). Other name: P_ROLE.`
-      WHEN 'BASIS_ROLE'     THEN `Basis step (only with P_BASIS / Yes at the start): creates or extends the PFCG role ` &&
-                                 `P_ROLE with the technical launchpad catalog(s) as menu (as SAP does with SAP_*_TCR_T ` &&
-                                 `roles), takes the authorizations from SU24, fills open fields with * (all processes) ` &&
-                                 `and generates the profile - PFCG APIs (PRGN_*, CL_PFCG_MENU_MODIFY), recorded in ` &&
-                                 `P_RLTRK if given. Long-term: users of the role can start the apps. Reversible: PFCG.`
-      WHEN 'BASIS_USER'     THEN `Basis step (only with P_BASIS / Yes at the start): assigns P_ROLE to P_USER (adds ` &&
-                                 `it, other roles stay; PRGN_RFC_ADD_USERS incl. user comparison) and clears the ` &&
-                                 `launchpad cache of the user. Changes the authorizations of that user. Reversible: SU01/PFCG.`
-      WHEN 'BASIS_BCAT'     THEN `Basis step (only with P_BASIS / Yes at the start and P_BCAT): creates the business ` &&
-                                 `catalog P_BCAT if missing and adds a reference to every tile and target mapping of the ` &&
-                                 `technical catalog(s); references to apps that no longer exist are removed, other ` &&
-                                 `entries stay. SAP's page builder API /UI2/CL_PB_API_CATALOG_PUB (customizing layer). ` &&
-                                 `LOCAL: only this client, NOT transported, no request - repeat in every client and ` &&
-                                 `system (kit or Launchpad Content Manager /UI2/FLPCM_CUST). Roles that contain P_BCAT ` &&
-                                 `show the apps. Uninstall keeps it: the app IDs are stable, after a new installation ` &&
-                                 `the references work again. Reversible: /UI2/FLPCM_CUST.`
-      WHEN 'BASIS_BCAT_FGN' THEN `Hint only: P_BCAT exists as cross-client business catalog (configuration layer). ` &&
-                                 `The page builder API records such a change only with a dialog, so the kit does not ` &&
-                                 `change it: add the apps of the technical catalog(s) in /UI2/FLPCM_CONF.`
+                                 `role P_ROLE of the deployer or the kit with P_BASIS). A new installation takes them over.`
+      WHEN 'ROLE_UPDATE'    THEN `Via the app deployer, step Basis (only with P_BASIS): creates the PFCG role P_ROLE ` &&
+                                 `(comment line marks it as created by the deployer) or extends such a role: technical catalog(s) into the ` &&
+                                 `menu (as SAP does with SAP_*_TCR_T roles), authorizations from SU24, open fields * (all processes), profile ` &&
+                                 `generated - PFCG APIs (PRGN_*, CL_PFCG_MENU_MODIFY), recorded in P_RLTRK if given (roles have no ` &&
+                                 `package). Long-term: users of the role can start the apps. Reversible: uninstall or PFCG.`
+      WHEN 'ROLE_MISSING'   THEN `Hint only (app deployer): the role does not exist and its option "create if missing" is off.`
+      WHEN 'ROLE_WAITING'   THEN `Hint only (app deployer, P_BASIS): the technical catalog does not exist yet - the role ` &&
+                                 `takes it once it exists; run again after LP_CATALOG.`
+      WHEN 'ROLE_FOREIGN'   THEN `Hint only (app deployer, P_BASIS): a role with the name P_ROLE exists that neither the ` &&
+                                 `deployer nor the kit created (no comment line of theirs). It is never changed, assigned or deleted - the ` &&
+                                 `role administration adds the listed technical catalog(s). Other name: P_ROLE.`
+      WHEN 'BCAT_UPDATE'    THEN `Via the app deployer, step Basis (only with P_BASIS and P_BCAT): creates the business ` &&
+                                 `catalog P_BCAT if missing and adds a reference to every tile and target mapping of the technical ` &&
+                                 `catalog(s); references to apps that no longer exist are removed, other entries stay. SAP's page builder ` &&
+                                 `API /UI2/CL_PB_API_CATALOG_PUB (customizing layer). LOCAL: only this client, no package, NOT transported, ` &&
+                                 `no request - repeat in every client and system (or Launchpad Content Manager /UI2/FLPCM_CUST). Roles that ` &&
+                                 `contain P_BCAT show the apps. Uninstall (UNINST_LP) removes the references of the apps. Reversible: ` &&
+                                 `/UI2/FLPCM_CUST.`
+      WHEN 'BCAT_MISSING'   THEN `Hint only (app deployer): the business catalog does not exist and its option "create if ` &&
+                                 `missing" is off.`
+      WHEN 'BCAT_FOREIGN'   THEN `Hint only (app deployer, P_BASIS): P_BCAT exists as cross-client business catalog ` &&
+                                 `(configuration layer). The page builder API records such a change only with a dialog, so it is not ` &&
+                                 `changed: add the apps of the technical catalog(s) in /UI2/FLPCM_CONF.`
+      WHEN 'USER_ASSIGN'    THEN `Via the app deployer, step My user (only with P_BASIS): assigns P_ROLE to P_USER (adds it, ` &&
+                                 `other roles stay; PRGN_RFC_ADD_USERS), user comparison for the role (RHAUTUPD_NEW, like PFUD) and clears ` &&
+                                 `the launchpad cache of the user. Only for a role the deployer or the kit created. Changes the ` &&
+                                 `authorizations of that user, only in this client. Reversible: uninstall or SU01/PFCG.`
+      WHEN 'USER_WAITING'   THEN `Hint only (app deployer, P_BASIS): the role does not exist yet - it is created by ` &&
+                                 `ROLE_UPDATE, then run again.`
+      WHEN 'NO_AUTH'        THEN `Hint only (app deployer): the user running the kit lacks authorizations that SAP's APIs of ` &&
+                                 `one deployer step check (named in the row) - the step is skipped. Ask the role administration for them ` &&
+                                 `or let it run the step (with the deployer on its own or the kit).`
+      WHEN 'CAT_MISSING'    THEN `Hint only (app deployer): the technical catalog does not exist and its option "create if ` &&
+                                 `missing" is off - not created by the kit itself.`
       WHEN 'LANG_DASH'      THEN `CRITICAL: sets the ABAP language version directly in the DDIC table (no SAP API for ` &&
                                  `this repair). Not transported by itself: activate the object afterwards so that a ` &&
                                  `request carries it, or repeat the repair in every system. Reversible only by the same direct change.`
@@ -2830,18 +2847,9 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
 
-  METHOD role_by_kit.
-    " only a role the kit created itself is deleted on uninstall (comment line 1)
-    SELECT SINGLE @abap_true FROM agr_texts
-      WHERE agr_name = @p_role AND line = '00001'
-        AND ( text = 'Created by ZAIK_INSTALL_AND_REPAIR (Basis steps)'
-           OR text = 'Created by ZPRC_INSTALL_AND_REPAIR_KIT (Basis steps)' )    " predecessor of the kit
-      INTO @r.
-  ENDMETHOD.
-
-
   METHOD lp_leftovers.
-    " launchpad content (and with P_BASIS the kit's role) of a repository that still exists
+    " launchpad content and SU24 values of a repository that still exist (role and business catalog of
+    " P_BASIS: the deployer's step Basis decides, UNINST_LP runs it)
     content_of( EXPORTING i_root = i_package IMPORTING es_content = DATA(ls_content) ).
     DATA(lv_apps) = 0.
     LOOP AT ls_content-apps INTO DATA(ls_app).
@@ -2863,9 +2871,6 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       CLEAR lv_catalog.
     ENDLOOP.
-    IF p_basis = abap_true AND ls_content-catalogs IS NOT INITIAL AND role_by_kit( ) = abap_true.
-      r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `, ` ) }role { p_role } (incl. assignments)|.
-    ENDIF.
     DATA(lv_su24) = lines( su24_leftovers( i_package ) ).
     IF lv_su24 > 0.
       r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `, ` ) }SU24 values of { lv_su24 } application(s)|.
@@ -2950,35 +2955,22 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD delete_lp.
-    " before the purge of the repository (its service bindings and job catalogs go with it): apps, the kit's role,
-    " catalogs - SAP's launchpad and PFCG APIs, recorded in P_TRKORR / P_RLTRK
+    " before the purge of the repository (its service bindings and job catalogs go with it), all by
+    " the app deployer with SAP's APIs: with P_BASIS first its steps My user and Basis (assignment, the
+    " role if the deployer or the kit created it, references in P_BCAT; P_RLTRK), then apps, SU24
+    " values and catalogs (P_TRKORR)
     DATA(lv_package) = CONV devclass( i_name ).
     DATA(lv_before) = lp_leftovers( lv_package ).
     IF i_test = abap_true.
-      r = |Delete { lv_before } (launchpad API, PFCG, SU24 API), record in { p_trkorr }|.
+      r = |Delete { lv_before } (launchpad API, SU24 API), record in { p_trkorr }| &&
+          COND string( WHEN p_basis = abap_true
+                         THEN |; P_BASIS: role { p_role } if the deployer or the kit created it, references | &&
+                              |in business catalog { p_bcat } (deployer step Basis)| ).
       RETURN.
     ENDIF.
     content_of( EXPORTING i_root = lv_package IMPORTING es_content = DATA(ls_content) ).
     DATA(lv_errors) = ``.
-
-    " the kit's role first (it lists the catalogs), then apps, SU24 values and catalogs by the app
-    " deployer (launchpad API, SU24 API, recorded in P_TRKORR like their creation)
-    IF p_basis = abap_true AND ls_content-catalogs IS NOT INITIAL AND role_by_kit( ) = abap_true.
-      DATA lv_role_error TYPE c LENGTH 1.
-      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DELETE'
-        EXPORTING
-          activity_group = p_role
-          show_dialog    = abap_false
-          request        = p_rltrk
-        IMPORTING
-          error_flag     = lv_role_error
-        EXCEPTIONS
-          OTHERS         = 1.
-      IF sy-subrc <> 0 OR lv_role_error IS NOT INITIAL.
-        lv_errors = |{ lv_errors } / role { p_role }: rc { sy-subrc } flag { lv_role_error }|.
-      ENDIF.
-      COMMIT WORK.
-    ENDIF.
+    DATA(lv_basis_error) = abap_false.
 
     deployer( EXPORTING is_content = ls_content
                         i_uninst   = abap_true
@@ -2990,10 +2982,13 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     LOOP AT lt_rows INTO DATA(ls_row) WHERE result CS 'ERROR'.
       lv_errors = |{ lv_errors } / { ls_row-object } { ls_row-obj_name }: { ls_row-result }|.
+      IF ls_row-category = 'UNINST_ROLE' OR ls_row-category = 'UNINST_BCAT' OR ls_row-category = 'UNINST_USER'.
+        lv_basis_error = abap_true.
+      ENDIF.
     ENDLOOP.
 
     DATA(lv_after) = lp_leftovers( lv_package ).
-    r = COND #( WHEN lv_after IS INITIAL THEN |Deleted: { lv_before }|
+    r = COND #( WHEN lv_after IS INITIAL AND lv_basis_error = abap_false THEN |Deleted: { lv_before }|
                 ELSE |ERROR: left { lv_after }{ lv_errors }| ).
   ENDMETHOD.
 
@@ -3034,7 +3029,9 @@ CLASS lcl_kit IMPLEMENTATION.
            i_category = ls_row-category
            i_object   = ls_row-object
            i_name     = ls_row-obj_name
-           i_devclass = COND #( WHEN ls_row-object = 'UIAC' OR ls_row-object = 'UIAD' THEN p_facnac )
+           " business catalogs (BCAT_*) are client customizing without package
+           i_devclass = COND #( WHEN ( ls_row-object = 'UIAC' OR ls_row-object = 'UIAD' )
+                                     AND ls_row-category NP 'BCAT*' THEN p_facnac )
            i_info     = COND string( WHEN ls_row-category = 'LP_CATALOG'
                                      THEN |{ ls_row-info } (defined in { mv_content_sources })|
                                      ELSE ls_row-info )
@@ -3055,11 +3052,27 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_json) = /ui2/cl_json=>serialize( data        = is_content
                                              pretty_name = /ui2/cl_json=>pretty_mode-camel_case
                                              compress    = abap_true ).
+    " steps of the deployer: Developer always; with P_BASIS also Basis (role P_ROLE and/or business
+    " catalog P_BCAT for the technical catalogs) and My user (P_ROLE for P_USER). The kit creates what is
+    " missing (options "create if missing" on)
+    DATA(lv_basis) = xsdbool( p_basis = abap_true AND is_content-catalogs IS NOT INITIAL
+                              AND ( p_role IS NOT INITIAL OR p_bcat IS NOT INITIAL ) ).
+    DATA(lv_user)  = xsdbool( p_basis = abap_true AND is_content-catalogs IS NOT INITIAL AND p_role IS NOT INITIAL ).
     FREE MEMORY ID c_deployer.
     TRY.
         SUBMIT (lv_prog) WITH p_json   = lv_json
+                         WITH p_sdev   = abap_true
+                         WITH p_sbas   = lv_basis
+                         WITH p_susr   = lv_user
+                         WITH p_newcat = abap_true
                          WITH p_facnac = p_facnac
                          WITH p_trkorr = p_trkorr
+                         WITH p_role   = p_role
+                         WITH p_newrol = abap_true
+                         WITH p_rltrk  = p_rltrk
+                         WITH p_bcat   = p_bcat
+                         WITH p_newbct = abap_true
+                         WITH p_user   = p_user
                          WITH p_test   = i_test
                          WITH p_uninst = i_uninst
                          WITH p_item   = i_item
@@ -3079,7 +3092,8 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD deployer_item.
-    " one step of the deployer (LP_CATALOG, LP_APP, SU24_MISSING); a test run says what it would do
+    " one finding of the deployer (LP_CATALOG, LP_APP, SU24_MISSING; with P_BASIS ROLE_UPDATE, BCAT_UPDATE,
+    " USER_ASSIGN); a test run says what it would do
     deployer( EXPORTING is_content = content( )
                         i_item     = |{ i_category } { i_object } { i_name }|
                         i_test     = i_test
@@ -3089,9 +3103,22 @@ CLASS lcl_kit IMPLEMENTATION.
       r = |ERROR: { lv_error }|.
       RETURN.
     ENDIF.
-    READ TABLE lt_rows INTO DATA(ls_row) INDEX 1.
-    r = COND #( WHEN sy-subrc = 0 THEN ls_row-result
-                ELSE `Exists already (nothing to do)` ).
+    READ TABLE lt_rows INTO DATA(ls_row) WITH KEY category = CONV #( i_category ).
+    IF sy-subrc = 0.
+      r = ls_row-result.
+      RETURN.
+    ENDIF.
+    " the step of the finding was skipped: the user lacks authorizations of SAP's APIs
+    DATA(lv_step) = |Step { SWITCH string( i_category WHEN 'ROLE_UPDATE' OR 'BCAT_UPDATE' THEN `Basis`
+                                                      WHEN 'USER_ASSIGN' THEN `My user`
+                                                      ELSE `Developer` ) } |.
+    LOOP AT lt_rows INTO ls_row WHERE category = 'NO_AUTH'.
+      IF ls_row-info CS lv_step.
+        r = |ERROR: { ls_row-info }|.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+    r = `Exists already (nothing to do)`.
   ENDMETHOD.
 
 
@@ -3416,19 +3443,6 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD stable_id.
-    " 32 hex characters like the IDs SAP generates, but always the same for the same key
-    TRY.
-        cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm  = 'MD5'
-                                                                   if_data       = i_key
-                                                         IMPORTING ef_hashstring = DATA(lv_hash) ).
-        r = to_upper( lv_hash ).
-      CATCH cx_abap_message_digest.
-        CLEAR r.   " empty: the launchpad API generates random IDs as before
-    ENDTRY.
-  ENDMETHOD.
-
-
   METHOD exception_text.
     " text of the exception plus its detail messages (the launchpad API puts the CTS messages
     " into MT_ADDITIONAL_MESSAGES)
@@ -3443,380 +3457,6 @@ CLASS lcl_kit IMPLEMENTATION.
         ENDIF.
       ENDLOOP.
     ENDIF.
-  ENDMETHOD.
-
-
-  METHOD return_errors.
-    LOOP AT it_return INTO DATA(ls_return) WHERE type CA 'EAX'.
-      r = |{ r } / { ls_return-message }|.
-    ENDLOOP.
-  ENDMETHOD.
-
-
-  METHOD role_missing_catalogs.
-    " technical catalogs of the content that exist but are not yet in the menu of P_ROLE
-    DATA(ls_content) = content( ).
-    LOOP AT ls_content-catalogs INTO DATA(ls_catalog).
-      SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_catalog-id INTO @DATA(lv_id).
-      CHECK sy-subrc = 0.
-      DATA(lv_pattern) = |X-SAP-UI2-CATALOGPAGE:{ ls_catalog-id }%|.
-      SELECT SINGLE @abap_true FROM agr_buffi WHERE agr_name = @p_role AND url LIKE @lv_pattern
-        INTO @DATA(lv_in_menu).
-      IF sy-subrc <> 0.
-        APPEND ls_catalog-id TO rt.
-      ENDIF.
-      CLEAR: lv_id, lv_in_menu.
-    ENDLOOP.
-  ENDMETHOD.
-
-
-  METHOD find_basis.
-    " only with P_BASIS (in dialog: Yes at the start). The technical catalogs go directly into the
-    " role; the business catalog P_BCAT is a separate step (find_bcat)
-    DATA(ls_content) = content( ).
-    CHECK p_role IS NOT INITIAL AND ls_content-catalogs IS NOT INITIAL.
-    DATA(lt_missing) = role_missing_catalogs( ).
-    SELECT SINGLE agr_name FROM agr_define WHERE agr_name = @p_role INTO @DATA(lv_role).
-    DATA(lv_exists) = xsdbool( sy-subrc = 0 ).
-    " a role of the same name that the kit did not create belongs to the role administration:
-    " never changed, extended or assigned by the kit (neither here nor on uninstall)
-    IF lv_exists = abap_true AND role_by_kit( ) = abap_false.
-      add( i_kind = c_follow i_category = 'BASIS_FOREIGN' i_object = 'ACGR' i_name = CONV #( p_role )
-           i_info = |Role { p_role } exists, maintained outside the kit - not changed. Catalog(s) for the | &&
-                    |role administration: { concat_lines_of( table = VALUE string_table(
-                                            FOR ls_cat IN ls_content-catalogs ( ls_cat-id ) ) sep = `, ` ) }| ).
-      RETURN.
-    ENDIF.
-    " the role takes its apps and authorizations from the launchpad content: wait until every
-    " catalog exists (LP_CATALOG / LP_APP of this or an earlier round)
-    LOOP AT ls_content-catalogs INTO DATA(ls_wait).
-      SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_wait-id INTO @DATA(lv_cat_id).
-      IF sy-subrc <> 0.
-        RETURN.
-      ENDIF.
-      CLEAR lv_cat_id.
-    ENDLOOP.
-    " SU24 proposals written after the role was generated (SU24_MISSING runs in the same or a
-    " later round): authorization objects in SU24 of the content apps, but not in the role
-    DATA lt_lacks TYPE string_table.
-    IF lv_exists = abap_true.
-      LOOP AT ls_content-su24 INTO DATA(ls_su24).
-        LOOP AT ls_su24-authorizations INTO DATA(ls_auth) WHERE okflag = `Y`.
-          CHECK NOT line_exists( lt_lacks[ table_line = ls_auth-object ] ).
-          SELECT SINGLE @abap_true FROM usobhash AS h
-            INNER JOIN usobx_c AS x ON x~name = h~name AND x~type = 'HT'
-            WHERE h~pgmid = 'R3TR' AND h~object = @ls_su24-object AND h~obj_name = @ls_su24-name
-              AND x~object = @ls_auth-object
-            INTO @DATA(lv_in_su24).
-          CHECK sy-subrc = 0.
-          SELECT SINGLE @abap_true FROM agr_1251
-            WHERE agr_name = @p_role AND object = @ls_auth-object AND deleted = @space
-            INTO @DATA(lv_in_role).
-          IF sy-subrc <> 0.
-            APPEND ls_auth-object TO lt_lacks.
-          ENDIF.
-          CLEAR: lv_in_su24, lv_in_role.
-        ENDLOOP.
-      ENDLOOP.
-    ENDIF.
-    SELECT SINGLE profile FROM agr_1016 WHERE agr_name = @p_role INTO @DATA(lv_profile).
-    DATA(lv_has_profile) = xsdbool( sy-subrc = 0 ).
-    IF lv_exists = abap_false OR lt_missing IS NOT INITIAL OR lv_has_profile = abap_false OR lt_lacks IS NOT INITIAL.
-      add( i_kind = c_follow i_category = 'BASIS_ROLE' i_object = 'ACGR' i_name = CONV #( p_role )
-           i_info = COND string(
-                      WHEN lv_exists = abap_false THEN |Role { p_role } missing|
-                      WHEN lt_missing IS NOT INITIAL
-                        THEN |Role { p_role } lacks catalog(s) { concat_lines_of( table = lt_missing sep = `, ` ) }|
-                      WHEN lt_lacks IS NOT INITIAL
-                        THEN |Role { p_role } lacks SU24 authorization(s) { concat_lines_of( table = lt_lacks sep = `, ` ) }|
-                      ELSE |Role { p_role } has no generated profile| )
-           i_action = 'Create/extend role (PFCG API)' ).
-    ENDIF.
-    DATA(lv_user) = COND xubname( WHEN p_user IS INITIAL THEN sy-uname ELSE p_user ).
-    SELECT SINGLE @abap_true FROM agr_users
-      WHERE agr_name = @p_role AND uname = @lv_user AND from_dat <= @sy-datum AND to_dat >= @sy-datum
-      INTO @DATA(lv_assigned).
-    " assigned is not enough: the profile has to be in the user master (user comparison)
-    SELECT SINGLE @abap_true FROM ust04 WHERE bname = @lv_user AND profile = @lv_profile
-      INTO @DATA(lv_compared).
-    IF lv_assigned = abap_false OR lv_compared = abap_false.
-      add( i_kind = c_follow i_category = 'BASIS_USER' i_object = 'USER' i_name = CONV #( lv_user )
-           i_info = COND string( WHEN lv_assigned = abap_false THEN |User { lv_user } does not have role { p_role }|
-                                 ELSE |User { lv_user } has role { p_role }, but not its profile (user comparison)| )
-           i_action = 'Assign role (PFCG API)' ).
-    ENDIF.
-    CLEAR: lv_assigned, lv_compared.
-  ENDMETHOD.
-
-
-  METHOD find_bcat.
-    " only with P_BASIS and P_BCAT: business catalog that references the apps of the technical
-    " catalog(s). A cross-client business catalog (configuration) belongs to the role administration:
-    " the page builder API records it only with a dialog - never changed by the kit
-    CHECK p_bcat IS NOT INITIAL AND content( )-catalogs IS NOT INITIAL.
-    DATA(lv_page) = |X-SAP-UI2-CATALOGPAGE:{ p_bcat }|.
-    SELECT SINGLE @abap_true FROM /ui2/pb_c_page WHERE id = @lv_page INTO @DATA(lv_conf).
-    IF sy-subrc = 0.
-      add( i_kind = c_follow i_category = 'BASIS_BCAT_FGN' i_object = 'UIAC' i_name = CONV #( p_bcat )
-           i_info = |Business catalog { p_bcat } is cross-client (configuration) - not changed by the kit. | &&
-                    |Add the apps of the technical catalog(s) in /UI2/FLPCM_CONF| ).
-      RETURN.
-    ENDIF.
-    DATA(lv_todo) = fill_bcat( abap_true ).
-    IF lv_todo IS NOT INITIAL.
-      add( i_kind = c_follow i_category = 'BASIS_BCAT' i_object = 'UIAC' i_name = CONV #( p_bcat )
-           i_info = lv_todo
-           i_action = 'Fill business catalog (local)' ).
-    ENDIF.
-  ENDMETHOD.
-
-
-  METHOD fill_bcat.
-    " business catalog P_BCAT in the customizing layer of THIS client: one reference per tile and
-    " target mapping of the technical catalog(s); references to apps that no longer exist are removed,
-    " other entries stay. SAP's page builder API (/UI2/CL_PB_API_CATALOG_PUB) with transport
-    " recording off: LOCAL, not transported - repeat in every client. Reference IDs are stable (same
-    " business catalog and app = same ID). Empty result: nothing to do
-    DATA lt_chip  TYPE /ui2/if_pb_api_catalog_extend=>tp_t_chip.
-    DATA lt_title TYPE /ui2/if_pb_api_catalog_extend=>tp_t_langu_title.
-    DATA lv_added   TYPE i.
-    DATA lv_removed TYPE i.
-    DATA(lv_page) = |X-SAP-UI2-CATALOGPAGE:{ p_bcat }|.
-    SELECT SINGLE @abap_true FROM /ui2/pb_c_pagem WHERE id = @lv_page INTO @DATA(lv_exists).
-    TRY.
-        DATA(lo_bcat) = NEW /ui2/cl_pb_api_catalog_pub( i_catalog_id = lv_page i_is_read_only = abap_false ).
-        IF lv_exists = abap_true.
-          lo_bcat->/ui2/if_pb_api_catalog_extend~get_chips_cust( IMPORTING et_chip        = lt_chip
-                                                                           et_langu_title = lt_title ).
-        ELSE.
-          lt_title = VALUE #( ( langu = sy-langu title = condense( CONV string( p_bcat ) ) ) ).
-        ENDIF.
-        LOOP AT content( )-catalogs INTO DATA(ls_catalog).
-          DATA(lv_tech)   = |X-SAP-UI2-CATALOGPAGE:{ ls_catalog-id }|.
-          DATA(lv_prefix) = |X-SAP-UI2-PAGE:{ lv_tech }:|.
-          SELECT id, basechipid FROM /ui2/pb_c_chip WHERE parentid = @lv_tech INTO TABLE @DATA(lt_tech).
-          LOOP AT lt_chip INTO DATA(ls_chip) WHERE ref_chip_id CP |{ lv_prefix }*|.
-            IF NOT line_exists( lt_tech[ id = ls_chip-ref_chip_id ] ).
-              DELETE TABLE lt_chip FROM ls_chip.
-              lv_removed += 1.
-            ENDIF.
-          ENDLOOP.
-          LOOP AT lt_tech INTO DATA(ls_tech).
-            CHECK NOT line_exists( lt_chip[ ref_chip_id = CONV string( ls_tech-id ) ] ).
-            DATA(lv_id) = stable_id( |{ lv_page }\|{ ls_tech-id }| ).
-            IF lv_id IS INITIAL.
-              lv_id = cl_system_uuid=>create_uuid_c32_static( ).
-            ENDIF.
-            INSERT VALUE #( id           = |X-SAP-UI2-PAGE:{ lv_page }:{ lv_id }|
-                            base_chip_id = ls_tech-basechipid
-                            ref_chip_id  = ls_tech-id ) INTO TABLE lt_chip.
-            lv_added += 1.
-          ENDLOOP.
-        ENDLOOP.
-        IF lv_added = 0 AND lv_removed = 0.
-          RETURN.
-        ENDIF.
-        r = |Business catalog { p_bcat }{ COND string( WHEN lv_exists = abap_false THEN ` (new)` ) }: | &&
-            |{ lv_added } reference(s) to add, { lv_removed } broken to remove - LOCAL in client { sy-mandt }, | &&
-            |not transported|.
-        IF i_test = abap_true.
-          RETURN.
-        ENDIF.
-        lo_bcat->/ui2/if_pb_api_catalog_extend~modify_cust( it_chip              = lt_chip
-                                                            it_langu_title       = lt_title
-                                                            iv_transport_enabled = abap_false ).
-        COMMIT WORK.
-        r = |Business catalog { p_bcat }{ COND string( WHEN lv_exists = abap_false THEN ` created` ) }: | &&
-            |{ lv_added } reference(s) added, { lv_removed } broken removed - LOCAL in client { sy-mandt }, | &&
-            |not transported|.
-      CATCH cx_root INTO DATA(lx).
-        r = |ERROR business catalog { p_bcat }: { exception_text( lx ) }|.
-    ENDTRY.
-  ENDMETHOD.
-
-
-  METHOD create_role.
-    DATA(lt_missing) = role_missing_catalogs( ).
-    DATA(lv_record) = COND string( WHEN p_rltrk IS NOT INITIAL THEN |, record in { p_rltrk }| ).
-    IF i_test = abap_true.
-      r = |Role { p_role }: create if missing, catalog(s) { concat_lines_of( table = lt_missing sep = `, ` ) } | &&
-          |into the menu, SU24 authorizations (open fields *), generate profile{ lv_record }|.
-      RETURN.
-    ENDIF.
-    DATA lt_return TYPE bapirettab.
-
-    SELECT SINGLE agr_name FROM agr_define WHERE agr_name = @p_role INTO @DATA(lv_role).
-    IF sy-subrc <> 0.
-      CALL FUNCTION 'PRGN_RFC_CREATE_AGR_MULTIPLE'
-        EXPORTING
-          activity_group      = p_role
-          activity_group_text = 'ABAP Processing Center: launchpad apps'
-          comment_text_line_1 = 'Created by ZAIK_INSTALL_AND_REPAIR (Basis steps)'
-          no_dialog           = abap_true
-          request             = p_rltrk
-        TABLES
-          return              = lt_return
-        EXCEPTIONS
-          OTHERS              = 1.
-      IF sy-subrc <> 0.
-        r = |ERROR: role not created ({ sy-subrc }){ return_errors( lt_return ) }|.
-        RETURN.
-      ENDIF.
-      COMMIT WORK.
-    ENDIF.
-
-    " PFCG takes the services of a catalog from the UI5 application index: after a new installation
-    " it may not be calculated yet (periodic job) - calculate it for the apps of the content
-    DATA(ls_content) = content( ).
-    LOOP AT ls_content-apps INTO DATA(ls_app) WHERE bsp IS NOT INITIAL.
-      DATA(lv_bsp) = to_upper( ls_app-bsp ).
-      SELECT SINGLE @abap_true FROM o2appl WHERE applname = @lv_bsp INTO @DATA(lv_bsp_exists).
-      CHECK sy-subrc = 0.
-      SELECT SINGLE @abap_true FROM /ui5/appidx WHERE bsp_appl_name = @lv_bsp INTO @DATA(lv_indexed).
-      IF sy-subrc <> 0.
-        SUBMIT /ui5/app_index_calculate WITH p_repo = lv_bsp EXPORTING LIST TO MEMORY AND RETURN.
-        CALL FUNCTION 'LIST_FREE_MEMORY'.
-      ENDIF.
-      CLEAR: lv_bsp_exists, lv_indexed.
-    ENDLOOP.
-
-    " catalogs into the menu; for catalogs already there the apps are calculated again (an earlier
-    " round may have added the catalog before the application index or SU24 existed)
-    DATA lt_nodes TYPE STANDARD TABLE OF agr_buffi-object_id WITH EMPTY KEY.
-    LOOP AT ls_content-catalogs INTO DATA(ls_cat).
-      DATA(lv_cat_pattern) = |X-SAP-UI2-CATALOGPAGE:{ ls_cat-id }%|.
-      SELECT object_id FROM agr_buffi WHERE agr_name = @p_role AND url LIKE @lv_cat_pattern
-        APPENDING TABLE @lt_nodes.
-    ENDLOOP.
-    IF lt_missing IS NOT INITIAL OR lt_nodes IS NOT INITIAL.
-      cl_pfcg_menu_modify=>retrieve_for_update( EXPORTING iv_role   = p_role
-                                                IMPORTING er_role   = DATA(lo_menu)
-                                                          et_return = lt_return ).
-      IF lo_menu IS NOT BOUND.
-        r = |ERROR: role menu not changeable{ return_errors( lt_return ) }|.
-        RETURN.
-      ENDIF.
-      LOOP AT lt_nodes INTO DATA(lv_node).
-        lo_menu->update_appl_for_group( EXPORTING iv_object_id      = lv_node
-                                                  iv_calculate_apps = abap_true
-                                        IMPORTING et_return         = DATA(lt_update) ).
-        " "data not changed" (S#302) is fine; errors are reported below
-        APPEND LINES OF VALUE bapirettab( FOR ls_u IN lt_update WHERE ( type = 'E' OR type = 'A' ) ( ls_u ) )
-          TO lt_return.
-      ENDLOOP.
-      LOOP AT lt_missing INTO DATA(lv_catalog).
-        " menu text (required): catalog title in the logon language, else English, else the ID
-        DATA(lv_text) = VALUE #( ls_content-catalogs[ id = lv_catalog ]-titles[ langu = sy-langu ]-title
-                                 DEFAULT VALUE #( ls_content-catalogs[ id = lv_catalog ]-titles[ langu = 'E' ]-title
-                                                  DEFAULT lv_catalog ) ).
-        lo_menu->menu_add_application_group(
-          EXPORTING iv_node_text      = CONV #( lv_text )
-                    iv_url_type       = 'CAT_PROVIDER'
-                    iv_url            = CONV #( |X-SAP-UI2-CATALOGPAGE:{ lv_catalog }?AUTH_DEFAULTS=X&DEST_FES=| )
-                    iv_calculate_apps = abap_true
-          IMPORTING et_return         = DATA(lt_add) ).
-        APPEND LINES OF lt_add TO lt_return.
-      ENDLOOP.
-      IF p_rltrk IS NOT INITIAL.
-        DATA(lv_request) = p_rltrk.
-        TRY.
-            lo_menu->role_add_to_request( EXPORTING iv_no_dialog = abap_true
-                                          IMPORTING et_return    = DATA(lt_request)
-                                          CHANGING  cv_request   = lv_request ).
-            APPEND LINES OF lt_request TO lt_return.
-          CATCH cx_root INTO DATA(lx_request).
-            APPEND VALUE #( type = 'E' message = lx_request->get_text( ) ) TO lt_return.
-        ENDTRY.
-      ENDIF.
-      cl_pfcg_menu_modify=>save( IMPORTING et_return = DATA(lt_save) ).
-      APPEND LINES OF lt_save TO lt_return.
-      COMMIT WORK.
-    ENDIF.
-
-    " authorizations from the menu (SU24 of the services), open fields *, profile generated
-    DATA lt_generate TYPE bapirettab.
-    CALL FUNCTION 'PRGN_AUTO_GENERATE_PROFILE_NEW'
-      EXPORTING
-        activity_group              = p_role
-        no_dialog                   = abap_true
-        rebuild_auth_data           = abap_true
-        org_levels_with_star        = abap_true
-        fill_empty_fields_with_star = abap_true
-        generate_profile            = abap_true
-        request                     = p_rltrk
-      TABLES
-        return                      = lt_generate
-      EXCEPTIONS
-        OTHERS                      = 1.
-    DATA(lv_generate_rc) = sy-subrc.
-    APPEND LINES OF lt_generate TO lt_return.
-    COMMIT WORK.
-
-    DATA(lt_still_missing) = role_missing_catalogs( ).
-    SELECT SINGLE profile FROM agr_1016 WHERE agr_name = @p_role INTO @DATA(lv_profile).
-    DATA(lv_has_profile) = xsdbool( sy-subrc = 0 ).
-    SELECT COUNT(*) FROM agr_1251 WHERE agr_name = @p_role AND deleted = @space INTO @DATA(lv_values).
-    r = COND #( WHEN lt_still_missing IS INITIAL AND lv_has_profile = abap_true
-                  THEN |Role { p_role }: catalog(s) in the menu, { lv_values } authorization value(s), | &&
-                       |profile { lv_profile }{ lv_record }|
-                ELSE |ERROR: role { p_role } incomplete (catalogs missing: | &&
-                     |{ concat_lines_of( table = lt_still_missing sep = `, ` ) }; profile: { lv_profile }; | &&
-                     |generation rc { lv_generate_rc }){ return_errors( lt_return ) }| ).
-  ENDMETHOD.
-
-
-  METHOD assign_role.
-    DATA(lv_user) = COND xubname( WHEN p_user IS INITIAL THEN sy-uname ELSE p_user ).
-    IF i_test = abap_true.
-      r = |Add role { p_role } to user { lv_user } (valid from today, other roles stay), clear launchpad cache|.
-      RETURN.
-    ENDIF.
-    DATA lt_add          TYPE STANDARD TABLE OF str_agrs.
-    DATA lt_unauthorized TYPE STANDARD TABLE OF str_agrs.
-    DATA lt_enqueued     TYPE STANDARD TABLE OF str_agrs.
-    DATA lt_not_existing TYPE STANDARD TABLE OF str_agrs.
-    lt_add = VALUE #( ( agr_name = p_role uname = lv_user from_dat = sy-datum to_dat = '99991231' ) ).
-    CALL FUNCTION 'PRGN_RFC_ADD_USERS'
-      TABLES
-        add_users_to_actgroups    = lt_add
-        not_authorized            = lt_unauthorized
-        enqueued                  = lt_enqueued
-        not_existing              = lt_not_existing
-      EXCEPTIONS
-        central_user_maint_active = 1
-        OTHERS                    = 2.
-    DATA(lv_rc) = sy-subrc.
-    COMMIT WORK.
-    " user comparison for this role only (what PFUD does): profile into the user master
-    SUBMIT rhautupd_new WITH s_agr    = p_role
-                        WITH sr_prof  = abap_true
-                        WITH sr_comp  = abap_true
-                        WITH hr_mode  = abap_false
-                        WITH show_err = abap_false
-                        EXPORTING LIST TO MEMORY AND RETURN.
-    CALL FUNCTION 'LIST_FREE_MEMORY'.
-    " the launchpad caches the catalogs per user
-    TRY.
-        CALL METHOD ('/UI2/CL_CACHE_MANAGER')=>('INVALIDATE_CACHE')
-          EXPORTING iv_all_users = abap_false iv_user = lv_user.
-      CATCH cx_root.
-    ENDTRY.
-
-    SELECT SINGLE profile FROM agr_1016 WHERE agr_name = @p_role INTO @DATA(lv_profile).
-    SELECT SINGLE @abap_true FROM agr_users
-      WHERE agr_name = @p_role AND uname = @lv_user AND to_dat >= @sy-datum
-      INTO @DATA(lv_assigned).
-    SELECT SINGLE @abap_true FROM ust04 WHERE bname = @lv_user AND profile = @lv_profile
-      INTO @DATA(lv_compared).
-    r = COND #( WHEN lv_assigned = abap_true AND lv_compared = abap_true
-                  THEN |Role { p_role } assigned to { lv_user }, profile { lv_profile } in the user master, cache cleared|
-                WHEN lv_assigned = abap_true
-                  THEN |ERROR: role assigned, but profile { lv_profile } not in the user master (run PFUD)|
-                WHEN lv_rc = 1 THEN `ERROR: central user administration active - assign in the CUA`
-                WHEN lt_unauthorized IS NOT INITIAL THEN `ERROR: no authorization to assign the role`
-                WHEN lt_enqueued IS NOT INITIAL THEN `ERROR: user or role locked`
-                WHEN lt_not_existing IS NOT INITIAL THEN `ERROR: user or role does not exist`
-                ELSE |ERROR: not assigned (rc { lv_rc })| ).
   ENDMETHOD.
 
 
@@ -5930,17 +5570,11 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = delete_worklist( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'DEPLOYER'.
         lv_result = install_deployer( i_test ).
-      WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING'.
+      WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING' OR 'ROLE_UPDATE' OR 'BCAT_UPDATE' OR 'USER_ASSIGN'.
         lv_result = deployer_item( i_category = cs_issue-category i_object = cs_issue-object
                                    i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'UNINST_LP'.
         lv_result = delete_lp( i_name = cs_issue-obj_name i_test = i_test ).
-      WHEN 'BASIS_ROLE'.
-        lv_result = create_role( i_test ).
-      WHEN 'BASIS_USER'.
-        lv_result = assign_role( i_test ).
-      WHEN 'BASIS_BCAT'.
-        lv_result = fill_bcat( i_test ).
       WHEN 'G4BA_NOHASH'.
         lv_result = delete_object_tables( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test )
                  && ` / ` && delete_tadir( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
@@ -6111,7 +5745,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_root_objects)  = lines( release_content( p_all ) ).
     DATA(lv_root_packages) = lines( subtree( p_all ) ) - 1.
     " catalogs of the installation descriptor that are left go first (launchpad API, like UNINST_LP
-    " of a repository; with P_BASIS also the kit's role)
+    " of a repository; with P_BASIS also the deployer's steps My user and Basis)
     DATA(lv_root_launchpad) = lp_leftovers( p_all ).
     IF lv_root_launchpad IS NOT INITIAL.
       add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LP' i_object = 'DEVC' i_name = CONV #( p_all )
