@@ -302,10 +302,12 @@ repositories, unit tests and ATC), so every push is tested on a clean system. Da
 purpose – use it in a development or test system only.
 
 1. Start `ZAIK_REGRESSION_JOB`: entry repository (`P_URL`, default ABAP-PRC), a workbench request for all runs
-   (`P_TRKORR`, never release it), times (`P_TIMES`, default `0600,1800`) in time zone `P_TZ` (default `CET`),
-   days to keep the run log (`P_KEEP`), the Fiori stage, the critical categories allowed (`S_GO`, default `*`).
-2. **Plan periodic jobs** creates one periodic job per time (`ZAIK_REG_<repository>_<HHMM>`, daily); **Run once now** starts one run
-   in background; **Delete planned jobs** removes them.
+   (`P_TRKORR`, never release it; if the project's objects are already locked in a request, take that one –
+   the kit names it in `LOCK_FOREIGN` – otherwise deletions and launchpad changes fail), times (`P_TIMES`,
+   default `0600,1800`) in time zone `P_TZ` (default `CET`), days to keep the run log (`P_KEEP`), the Fiori
+   stage, the critical categories allowed (`S_GO`, default `*`).
+2. **Plan periodic jobs** creates one periodic job per time (`ZAIK_REG_<repository>_<HHMM>`, daily);
+   **Run once now** starts one run in background; **Delete planned jobs** removes them.
 
 Every job has two steps: (1) the installer with `P_KITONL` pulls `$ZAIK`; (2) the job replaces the installer by
 the version on GitHub if it differs, re-plans the job when daylight saving time moved it, runs the uninstall and
