@@ -4459,8 +4459,12 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     " component and language version as the parent (the package itself is not there yet)
     target_attributes( EXPORTING i_devclass = lv_parent IMPORTING es_attr = DATA(ls_attr) ).
+    " short text as in package.devc.xml: otherwise the next pull resets the package (PKG_TEXT)
+    DATA(lt_texts) = repo_texts( ).
+    READ TABLE lt_texts INTO DATA(ls_repo_text) WITH TABLE KEY devclass = lv_pack.
     DATA(ls_data) = VALUE scompkdtln( devclass   = lv_pack
-                                      ctext      = CONV #( lv_pack )
+                                      ctext      = COND #( WHEN ls_repo_text-ctext IS NOT INITIAL
+                                                           THEN ls_repo_text-ctext ELSE CONV #( lv_pack ) )
                                       parentcl   = lv_parent
                                       dlvunit    = ls_attr-dlvunit
                                       korrflag   = abap_true
