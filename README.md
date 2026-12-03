@@ -12,7 +12,10 @@ follows the [installation descriptor](#installation-descriptor) below.
 | Path | What |
 | --- | --- |
 | [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) | The installer: one report, no DDIC objects, no text pool. Paste it into `$TMP` and run it. Not an abapGit object, so an uninstall never deletes it. |
-| [`installer/zaik_app_deployer.abap`](installer/zaik_app_deployer.abap) | The [app deployer](#app-deployer) `ZAIK_APP_DEPLOYER`: a stand-alone tool that deploys one Fiori app to the launchpad in three steps – Developer (catalog, launchpad app, SU24 values), Basis (role, business catalog), My user (role assignment). The installer installs it into `$TMP` itself (step `DEPLOYER`) and calls it. |
+| [`src/`](src/) | The kit's tools in abapGit format. The installer pulls them into the local package `$ZAIK` (below `$TMP`, not transported) before every run (step `KIT_UPDATE`). |
+| [`src/zaik_app_deployer.prog.abap`](src/zaik_app_deployer.prog.abap) | The [app deployer](#app-deployer) `ZAIK_APP_DEPLOYER`: a stand-alone tool that deploys one Fiori app to the launchpad in three steps – Developer (catalog, launchpad app, SU24 values), Basis (role, business catalog), My user (role assignment). The installer calls it for every app. |
+| [`src/zaik_regression_job.prog.abap`](src/zaik_regression_job.prog.abap) | The [regression job](#regression-job) `ZAIK_REGRESSION_JOB`: uninstalls and installs a project on a schedule and writes the verdict to the run log. |
+| `src/zaik_run.tabl.xml`, `src/zaik_run_item.tabl.xml` | The [run log](#run-log) `ZAIK_RUN` (one row per run) and `ZAIK_RUN_ITEM` (one row per finding). |
 
 ## Install the kit
 
@@ -21,12 +24,17 @@ Requirements: an on-premise or private cloud ABAP system (tested on S/4HANA 2023
 
 1. SE38 (or ADT): create report `ZAIK_INSTALL_AND_REPAIR` in `$TMP`.
 2. Paste [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap), activate.
-3. Run it. Every field has F1 help. Nothing else is needed: the kit installs no objects of its own besides the
-   app deployer in `$TMP`, and the installed projects do not depend on it. If an earlier kit version installed
-   the package `ZAIK` (contract of the former BAdI deployment descriptors), the kit offers to delete it (critical
-   step `UNINST_AIK`) – only a hint while objects outside `ZAIK` still use it.
+3. Run it. Every field has F1 help. Nothing else is needed: before every run the kit creates the local package
+   `$ZAIK` (below `$TMP`, software component `LOCAL`, never transported), registers it in abapGit with this
+   repository and pulls [`src/`](src/) into it (step `KIT_UPDATE`): app deployer, regression job, run log.
+   The installed projects do not depend on these tools. If an earlier kit version installed the package `ZAIK`
+   (contract of the former BAdI deployment descriptors), the kit offers to delete it (critical step
+   `UNINST_AIK`, hint `KIT_WAITING` until then) – only a hint while objects outside `ZAIK` still use it.
 
-To update the kit, paste the new version over the old one.
+**Update the kit:** the kit compares itself with
+[`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) on GitHub. If they differ, it
+stops with `KIT_OUTDATED` (it never overwrites itself while it runs): paste the new version over the old one,
+activate, start again. The [regression job](#regression-job) does this by itself before every run.
 
 ## Use it – example ABAP Processing Center
 
@@ -201,11 +209,11 @@ F1 on every field explains what happens, whether it is critical, reversible and 
 
 ## App deployer
 
-`ZAIK_APP_DEPLOYER` ([`installer/zaik_app_deployer.abap`](installer/zaik_app_deployer.abap)) deploys one Fiori
+`ZAIK_APP_DEPLOYER` ([`src/zaik_app_deployer.prog.abap`](src/zaik_app_deployer.prog.abap)) deploys one Fiori
 app (OData V4 service binding) or application job catalog to the launchpad of an on-premise or private cloud ABAP
 system – with SAP's own APIs, the way the role administration would do it by hand. It is a stand-alone tool for
-the development system: one report, no text pool, no DDIC objects; copy it into `$TMP` (SE38 or ADT), activate,
-run. Nothing depends on it. Useful in a sandbox or trial system where the developer is the administrator as well.
+the development system: one report, no text pool, no DDIC objects. The installer brings it into `$ZAIK`; without
+the installer copy it into `$TMP` (SE38 or ADT), activate, run. Nothing depends on it. Useful in a sandbox or trial system where the developer is the administrator as well.
 
 ### Three steps
 
@@ -268,6 +276,45 @@ A new app `ZUI_MY_APP_O4` in your sandbox, everything in one run:
 
 A program can call the deployer via `SUBMIT` with the content as JSON (`p_json`, several apps and catalogs) and
 read its findings from memory ID `ZAIK_APP_DEPLOYER`.
+
+## Run log
+
+Every run of the installer (also a test run) writes one row into `ZAIK_RUN` and one row per finding into
+`ZAIK_RUN_ITEM` – if the two tables exist (they come with `$ZAIK`; the installer reads them dynamically, so it also
+runs without them). The findings also go to memory ID `ZAIK_INSTALL_AND_REPAIR` as before.
+
+| `ZAIK_RUN` field | Content |
+| --- | --- |
+| `RUN_ID`, `PARENT_ID` | ID of the run; for runs of the regression job the ID of its `REGRESSION` row |
+| `SYSTEM_ID`, `REPO_URL`, `RUN_MODE`, `STAGE`, `TEST_RUN` | system, entry repository, `INSTALL` / `UNINSTALL` / `KIT_UPDATE` / `REGRESSION`, Fiori stage `DEV` / `BAS` / `USR`, test run |
+| `STARTED_AT`, `FINISHED_AT` | UTC time stamps |
+| `VERDICT`, `ERRORS`, `WARNINGS`, `OPEN_STEPS`, `SUMMARY` | `G` green, `Y` yellow, `R` red – as the summary row of the list |
+| `RUN_USER`, `JOB_NAME`, `JOB_COUNT`, `TRKORR` | who, which background job, which request |
+
+`ZAIK_RUN_ITEM` holds the rows of the result list (`PRIO`, `STATUS`, `CATEGORY`, object, `INFO`, `ACTION`,
+`RESULT_TEXT`, `RISK`).
+
+## Regression job
+
+`ZAIK_REGRESSION_JOB` ([`src/zaik_regression_job.prog.abap`](src/zaik_regression_job.prog.abap)) rebuilds a
+project at fixed times of the day: uninstall everything, then install everything again (with the optional
+repositories, unit tests and ATC), so every push is tested on a clean system. Data of the project is lost on
+purpose – use it in a development or test system only.
+
+1. Start `ZAIK_REGRESSION_JOB`: entry repository (`P_URL`, default ABAP-PRC), a workbench request for all runs
+   (`P_TRKORR`, never release it), times (`P_TIMES`, default `0600,1800`) in time zone `P_TZ` (default `CET`),
+   days to keep the run log (`P_KEEP`), the Fiori stage, the critical categories allowed (`S_GO`, default `*`).
+2. **Plan periodic jobs** creates one periodic job per time (`ZAIK_REG_<repository>_<HHMM>`, daily); **Run once now** starts one run
+   in background; **Delete planned jobs** removes them.
+
+Every job has two steps: (1) the installer with `P_KITONL` pulls `$ZAIK`; (2) the job replaces the installer by
+the version on GitHub if it differs, re-plans the job when daylight saving time moved it, runs the uninstall and
+then the install (also when the uninstall failed) and writes a row `RUN_MODE = REGRESSION` with the worst verdict.
+A red verdict ends the job with an error (SM37: cancelled). Read the result:
+
+```sql
+SELECT * FROM zaik_run WHERE run_mode = 'REGRESSION' ORDER BY started_at DESCENDING
+```
 
 ## License
 
