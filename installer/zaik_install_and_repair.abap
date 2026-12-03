@@ -88,6 +88,9 @@
 *&                Standard ABAP needs a component that allows it
 *&                (ABAP_LANGU_SWCMP), else HOME. Set via
 *&                IF_PACKAGE->SET_ALL_ATTRIBUTES, recorded in P_TRKORR
+*&  PKG_TEXT      short text differs from package.devc.xml of the
+*&                repository: abapGit would reset the package on pull
+*&                (Standard ABAP, HOME, no parent) - set via package API
 *&  PKG_LANG      language version differs from the descriptor: set via
 *&                IF_PACKAGE->SET_ALL_ATTRIBUTES (sign PACKKIND),
 *&                recorded in P_TRKORR. Packages not in the
@@ -529,6 +532,17 @@ CLASS lcl_descriptor DEFINITION FINAL.
                                           i_file   TYPE string DEFAULT `installation-descriptor.json`
                                 EXPORTING e_json   TYPE string
                                           e_error  TYPE string.
+    TYPES: BEGIN OF ty_git_file,
+             path     TYPE string,
+             filename TYPE string,
+             data     TYPE xstring,
+           END OF ty_git_file,
+           tt_git_file TYPE STANDARD TABLE OF ty_git_file WITH EMPTY KEY.
+    "! All files of a branch via the abapGit API (reads only, changes nothing)
+    CLASS-METHODS fetch_abapgit_files IMPORTING i_repo   TYPE string
+                                                i_branch TYPE string DEFAULT `main`
+                                      EXPORTING et_files TYPE tt_git_file
+                                                e_error  TYPE string.
 ENDCLASS.
 
 
@@ -670,8 +684,23 @@ CLASS lcl_descriptor IMPLEMENTATION.
 
 
   METHOD fetch_abapgit.
+    " a file of installer/ in branch I_BRANCH
+    CLEAR: e_json, e_error.
+    fetch_abapgit_files( EXPORTING i_repo = i_repo i_branch = i_branch
+                         IMPORTING et_files = DATA(lt_files) e_error = e_error ).
+    CHECK e_error IS INITIAL.
+    READ TABLE lt_files INTO DATA(ls_file) WITH KEY path = `/installer/` filename = i_file.
+    IF sy-subrc = 0.
+      e_json = cl_abap_codepage=>convert_from( ls_file-data ).
+    ELSE.
+      e_error = |installer/{ i_file } not in { i_repo } (branch { i_branch })|.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD fetch_abapgit_files.
     " abapGit API (ZCL_ABAPGIT_GIT_PORCELAIN=>PULL_BY_BRANCH), called dynamically: the kit has no
-    " static dependency on abapGit. Reads the files of branch main without changing anything
+    " static dependency on abapGit. Reads the files of the branch without changing anything
     DATA lr_result TYPE REF TO data.
     DATA(lv_branch) = |refs/heads/{ i_branch }|.
     DATA lv_repo   TYPE string.
@@ -681,7 +710,7 @@ CLASS lcl_descriptor IMPLEMENTATION.
                    <lv_path>   TYPE any,
                    <lv_name>   TYPE any,
                    <lv_data>   TYPE xstring.
-    CLEAR: e_json, e_error.
+    CLEAR: et_files, e_error.
     lv_repo = i_repo.
     TRY.
         CREATE DATA lr_result TYPE ('ZCL_ABAPGIT_GIT_PORCELAIN=>TY_PULL_RESULT').
@@ -695,16 +724,14 @@ CLASS lcl_descriptor IMPLEMENTATION.
         IF sy-subrc = 0.
           LOOP AT <lt_files> ASSIGNING <ls_file>.
             ASSIGN COMPONENT 'PATH' OF STRUCTURE <ls_file> TO <lv_path>.
-            CHECK sy-subrc = 0 AND <lv_path> = `/installer/`.
+            CHECK sy-subrc = 0.
             ASSIGN COMPONENT 'FILENAME' OF STRUCTURE <ls_file> TO <lv_name>.
-            CHECK sy-subrc = 0 AND <lv_name> = i_file.
+            CHECK sy-subrc = 0.
             ASSIGN COMPONENT 'DATA' OF STRUCTURE <ls_file> TO <lv_data>.
             CHECK sy-subrc = 0.
-            e_json = cl_abap_codepage=>convert_from( <lv_data> ).
-            RETURN.
+            APPEND VALUE #( path = <lv_path> filename = <lv_name> data = <lv_data> ) TO et_files.
           ENDLOOP.
         ENDIF.
-        e_error = |installer/{ i_file } not in { i_repo } (branch { i_branch })|.
       CATCH cx_root INTO DATA(lx_git).
         e_error = |{ lx_git->get_text( ) } (abapGit developer version needed)|.
     ENDTRY.
@@ -827,6 +854,12 @@ CLASS lcl_kit DEFINITION FINAL.
              text_de  TYPE as4text,
            END OF ty_expected,
            tt_expected TYPE STANDARD TABLE OF ty_expected WITH EMPTY KEY,
+           " short text of a package in package.devc.xml of its repository
+           BEGIN OF ty_repo_text,
+             devclass TYPE devclass,
+             ctext    TYPE as4text,
+           END OF ty_repo_text,
+           tt_repo_text TYPE SORTED TABLE OF ty_repo_text WITH UNIQUE KEY devclass,
            " rows of the run log (tables ZAIK_RUN and ZAIK_RUN_ITEM, written dynamically)
            BEGIN OF ty_run,
              run_id      TYPE sysuuid_x16,
@@ -1176,6 +1209,13 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS copy_package_attributes IMPORTING i_name   TYPE sobj_name
                                               i_test   TYPE abap_bool
                                     RETURNING VALUE(r) TYPE string.
+    " short texts of the packages in the repositories (package.devc.xml), read once per run
+    DATA mt_repo_texts      TYPE tt_repo_text.
+    DATA mv_repo_texts_read TYPE abap_bool.
+    METHODS repo_texts RETURNING VALUE(rt) TYPE tt_repo_text.
+    METHODS set_package_text IMPORTING i_name   TYPE sobj_name
+                                       i_test   TYPE abap_bool
+                             RETURNING VALUE(r) TYPE string.
     METHODS set_package_language IMPORTING i_name   TYPE sobj_name
                                            i_test   TYPE abap_bool
                                  RETURNING VALUE(r) TYPE string.
@@ -2096,7 +2136,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     " deterministic order: precondition, packages, repositories in catalog order (tools, core,
     " demos, tests), activation - then everything else
-    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_PARENT` ) ( `PKG_REPARENT` ) ( `PKG_LANG` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `FIORI_AUTH` ) ( `PKG_OBSOLETE` )
+    DATA(lt_order) = VALUE string_table( ( `PKG_MISSING` ) ( `PKG_PARENT` ) ( `PKG_REPARENT` ) ( `PKG_TEXT` ) ( `PKG_LANG` ) ( `PKG_ATTR` ) ( `PKG_RECORD` ) ( `FIORI_AUTH` ) ( `PKG_OBSOLETE` )
                                          ( `TADIR_DELFLAG` ) ( `TADIR_STALE` ) ( `REPO_MISSING` ) ( `REPO_RELEASE` ) ( `RELEASE_OBJ` )
                                          ( `REPO_PULL` ) ( `INACTIVE` ) ).
     LOOP AT lt_order INTO DATA(lv_category).
@@ -2352,6 +2392,10 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `(IF_PACKAGE->SET_ALL_ATTRIBUTES); recorded in P_TRKORR, so the follow-on systems get ` &&
                                  `the same attributes. Long-term: decides where changes are transported. Reversible in ` &&
                                  `SE21/ADT; SAP refuses changes that do not fit the content.`
+      WHEN 'PKG_TEXT'       THEN `Sets the short text of the package to the one in package.devc.xml of its repository ` &&
+                                 `(package API, recorded in P_TRKORR). Reason: abapGit deserializes a package on pull when ` &&
+                                 `that file differs from the system (e.g. only the short text) and resets it to Standard ` &&
+                                 `ABAP, component HOME, no parent. Reversible in SE21/ADT; the next pull sets the text anyway.`
       WHEN 'PKG_LANG'       THEN `Sets the ABAP language version of the package as the installation descriptor gives it ` &&
                                  `(package API IF_PACKAGE->SET_ALL_ATTRIBUTES with the sign PACKKIND, as abapGit does); ` &&
                                  `recorded in P_TRKORR. Typical cause: a pull reset the package (abapGit deserializes ` &&
@@ -4154,6 +4198,26 @@ CLASS lcl_kit IMPLEMENTATION.
       SELECT SINGLE dlvunit, package_kind, pdevclass, korrflag FROM tdevc WHERE devclass = @lv_pack INTO @DATA(ls_old).
       CHECK sy-subrc = 0.       " no TDEVC: ORPHAN_TADIR
       target_attributes( EXPORTING i_devclass = lv_pack IMPORTING e_source = DATA(lv_source) es_attr = DATA(ls_new) ).
+      " short text as in package.devc.xml of the repository: otherwise abapGit deserializes the
+      " package on the next pull and resets it (Standard ABAP, HOME, no parent)
+      DATA(lt_texts) = repo_texts( ).
+      READ TABLE lt_texts INTO DATA(ls_repo_text) WITH TABLE KEY devclass = lv_pack.
+      IF sy-subrc = 0.
+        SELECT SINGLE masterlang FROM tadir
+          WHERE pgmid = 'R3TR' AND object = 'DEVC' AND obj_name = @lv_pack
+          INTO @DATA(lv_masterlang).
+        SELECT SINGLE ctext FROM tdevct
+          WHERE devclass = @lv_pack AND spras = @( COND #( WHEN lv_masterlang IS INITIAL THEN 'E' ELSE lv_masterlang ) )
+          INTO @DATA(lv_ctext).
+        IF lv_ctext <> ls_repo_text-ctext.
+          add( i_prio = 1 i_kind = c_struct i_category = 'PKG_TEXT' i_object = 'DEVC' i_name = ls_tadir-obj_name
+               i_devclass = ls_tadir-devclass
+               i_info = |Short text '{ lv_ctext }' differs from package.devc.xml '{ ls_repo_text-ctext }': the pull | &&
+                        |would reset the package (Standard ABAP, HOME, no parent)|
+               i_action = 'Set short text (package API)' ).
+        ENDIF.
+        CLEAR: lv_masterlang, lv_ctext.
+      ENDIF.
       " language version (e.g. reset by a pull: abapGit deserializes package.devc.xml when it differs)
       IF ls_old-package_kind <> ls_new-package_kind.
         add( i_prio = 1 i_kind = c_struct i_category = 'PKG_LANG' i_object = 'DEVC' i_name = ls_tadir-obj_name
@@ -4230,8 +4294,13 @@ CLASS lcl_kit IMPLEMENTATION.
       WHERE devclass = @lv_like
       INTO @DATA(ls_parent).
     target_attributes( EXPORTING i_devclass = lv_pack IMPORTING es_attr = DATA(ls_attr) ).
+    " short text as in package.devc.xml of the repository (else the pull resets the package, PKG_TEXT),
+    " then the descriptor
+    DATA(lt_texts) = repo_texts( ).
+    READ TABLE lt_texts INTO DATA(ls_repo_text) WITH TABLE KEY devclass = lv_pack.
     DATA(ls_data) = VALUE scompkdtln( devclass   = lv_pack
-                                      ctext      = COND #( WHEN ls_exp-text_en IS NOT INITIAL
+                                      ctext      = COND #( WHEN ls_repo_text-ctext IS NOT INITIAL THEN ls_repo_text-ctext
+                                                           WHEN ls_exp-text_en IS NOT INITIAL
                                                            THEN ls_exp-text_en ELSE CONV #( lv_pack ) )
                                       parentcl   = ls_exp-parentcl
                                       dlvunit    = ls_attr-dlvunit
@@ -4447,6 +4516,110 @@ CLASS lcl_kit IMPLEMENTATION.
       RETURN.
     ENDIF.
     r = |{ save_package_attributes( i_devclass = lv_pack is_attr = ls_new ) } ({ lv_source })|.
+  ENDMETHOD.
+
+
+  METHOD repo_texts.
+    " the short text of every package in its repository (package.devc.xml). abapGit deserializes a
+    " package on pull when that file differs from the system - e.g. only the short text - and then
+    " resets it: Standard ABAP, component HOME, no parent. Same text = no reset. Read once per run via
+    " the abapGit API; a repository that cannot be read (private, no abapGit) is left out
+    IF mv_repo_texts_read = abap_true.
+      rt = mt_repo_texts.
+      RETURN.
+    ENDIF.
+    mv_repo_texts_read = abap_true.
+    CHECK abapgit_installed( ) = abap_true.
+    LOOP AT lcl_descriptor=>gs-repositories INTO DATA(ls_repo) WHERE package IS NOT INITIAL AND url IS NOT INITIAL.
+      lcl_descriptor=>fetch_abapgit_files( EXPORTING i_repo   = ls_repo-url
+                                           IMPORTING et_files = DATA(lt_files) e_error = DATA(lv_error) ).
+      CHECK lv_error IS INITIAL.
+      " starting folder and folder logic from .abapgit.xml (defaults of abapGit: /src/, PREFIX)
+      DATA(lv_start) = `/src/`.
+      DATA(lv_logic) = `PREFIX`.
+      READ TABLE lt_files INTO DATA(ls_dot) WITH KEY path = `/` filename = `.abapgit.xml`.
+      IF sy-subrc = 0.
+        DATA(lv_dot) = cl_abap_codepage=>convert_from( ls_dot-data ).
+        FIND PCRE `<STARTING_FOLDER>([^<]*)</STARTING_FOLDER>` IN lv_dot SUBMATCHES DATA(lv_found).
+        IF sy-subrc = 0 AND lv_found IS NOT INITIAL.
+          lv_start = lv_found.
+        ENDIF.
+        FIND PCRE `<FOLDER_LOGIC>([^<]*)</FOLDER_LOGIC>` IN lv_dot SUBMATCHES lv_found.
+        IF sy-subrc = 0 AND lv_found IS NOT INITIAL.
+          lv_logic = to_upper( lv_found ).
+        ENDIF.
+      ENDIF.
+      DATA(lv_start_len) = strlen( lv_start ).
+      LOOP AT lt_files INTO DATA(ls_file) WHERE filename = `package.devc.xml`.
+        CHECK strlen( ls_file-path ) >= lv_start_len AND ls_file-path(lv_start_len) = lv_start.
+        DATA(lv_rest) = substring( val = ls_file-path off = lv_start_len ).
+        SPLIT lv_rest AT `/` INTO TABLE DATA(lt_folders).
+        DELETE lt_folders WHERE table_line IS INITIAL.
+        " folder -> package: PREFIX = parent name + '_' + folder; FULL = the folder is the name
+        DATA(lv_package) = CONV string( ls_repo-package ).
+        LOOP AT lt_folders INTO DATA(lv_folder).
+          lv_package = COND #( WHEN lv_logic = `FULL` THEN to_upper( lv_folder )
+                               ELSE |{ lv_package }_{ to_upper( lv_folder ) }| ).
+        ENDLOOP.
+        DATA(lv_xml) = cl_abap_codepage=>convert_from( ls_file-data ).
+        FIND PCRE `<CTEXT>([^<]*)</CTEXT>` IN lv_xml SUBMATCHES DATA(lv_text).
+        CHECK sy-subrc = 0.
+        REPLACE ALL OCCURRENCES OF `&lt;`   IN lv_text WITH `<`.
+        REPLACE ALL OCCURRENCES OF `&gt;`   IN lv_text WITH `>`.
+        REPLACE ALL OCCURRENCES OF `&quot;` IN lv_text WITH `"`.
+        REPLACE ALL OCCURRENCES OF `&apos;` IN lv_text WITH `'`.
+        REPLACE ALL OCCURRENCES OF `&amp;`  IN lv_text WITH `&`.
+        INSERT VALUE #( devclass = CONV #( lv_package ) ctext = CONV #( lv_text ) ) INTO TABLE mt_repo_texts.
+      ENDLOOP.
+    ENDLOOP.
+    rt = mt_repo_texts.
+  ENDMETHOD.
+
+
+  METHOD set_package_text.
+    " package API: the short text of package.devc.xml, so the next pull finds no difference and does
+    " not deserialize (reset) the package; SAVE with P_TRKORR records R3TR DEVC
+    DATA lo_package TYPE REF TO if_package.
+    DATA(lv_pack) = CONV devclass( i_name ).
+    DATA(lt_texts) = repo_texts( ).
+    READ TABLE lt_texts INTO DATA(ls_text) WITH TABLE KEY devclass = lv_pack.
+    IF sy-subrc <> 0.
+      r = `ERROR: no short text in package.devc.xml of the repository`.
+      RETURN.
+    ENDIF.
+    IF i_test = abap_true.
+      r = |Package API: short text '{ ls_text-ctext }'| &&
+          COND string( WHEN p_trkorr IS NOT INITIAL THEN |, recorded in { p_trkorr }| ).
+      RETURN.
+    ENDIF.
+    cl_package_factory=>load_package( EXPORTING  i_package_name = lv_pack
+                                                 i_force_reload = abap_true
+                                      IMPORTING  e_package      = lo_package
+                                      EXCEPTIONS OTHERS         = 1 ).
+    IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
+      r = |ERROR load: { last_message( ) }|.
+      RETURN.
+    ENDIF.
+    lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
+                                EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0.
+      r = |ERROR lock: { last_message( ) }|.
+      RETURN.
+    ENDIF.
+    lo_package->set_all_attributes( EXPORTING  i_package_data = VALUE scompkdtln( devclass = lv_pack
+                                                                                  ctext    = ls_text-ctext )
+                                               i_data_sign    = VALUE scompksign( ctext = abap_true )
+                                    EXCEPTIONS OTHERS         = 1 ).
+    IF sy-subrc <> 0.
+      r = |ERROR short text: { last_message( ) }|.
+    ELSE.
+      lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
+                        EXCEPTIONS OTHERS              = 1 ).
+      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+                  ELSE |Package API: short text '{ ls_text-ctext }', recorded in | &&
+                       |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
+    ENDIF.
+    lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
   ENDMETHOD.
 
 
@@ -5923,6 +6096,8 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = copy_package_attributes( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'PKG_LANG'.
         lv_result = set_package_language( i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'PKG_TEXT'.
+        lv_result = set_package_text( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'PKG_PARENT' OR 'PKG_REPARENT'.
         lv_result = set_package_parent( i_name = cs_issue-obj_name i_parent = cs_issue-devclass i_test = i_test ).
       WHEN 'PKG_OBSOLETE'.
