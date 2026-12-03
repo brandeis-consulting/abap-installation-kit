@@ -164,9 +164,10 @@
 *&
 *& The kit itself (prio 0, every run):
 *&  KIT_OUTDATED  this report differs from installer/
-*&                zaik_install_and_repair.abap on GitHub (P_KITSRC): it
-*&                does not replace itself while it runs - copy the new
-*&                version, run again (P_KITCHK = space: no check)
+*&                zaik_install_and_repair.abap on GitHub (P_KITSRC): the
+*&                step writes that version over this report (syntax
+*&                check first), the run stops - start it again
+*&                (P_KITCHK = space: no check)
 *&  KIT_UPDATE    its tools - app deployer ZAIK_APP_DEPLOYER, run log
 *&                ZAIK_RUN/_ITEM - are the
 *&                abapGit repository of the kit (/src, P_KITURL) in the
@@ -555,7 +556,8 @@ CLASS lcl_descriptor IMPLEMENTATION.
           CLEAR gv_error.
           gv_source = |{ condense( CONV string( i_url ) ) } (abapGit, branch main)|.
         ELSE.
-          gv_error = |{ gv_error } / via abapGit: { lv_git_error }|.
+          " the abapGit reason first: the HTTPS text is long and a finding keeps 255 characters
+          gv_error = |Installation descriptor via abapGit not read: { lv_git_error } / via HTTPS: { gv_error }|.
         ENDIF.
       ENDIF.
       IF gv_error IS NOT INITIAL.
@@ -1109,6 +1111,8 @@ CLASS lcl_kit DEFINITION FINAL.
                c_item_tab TYPE tabname VALUE 'ZAIK_RUN_ITEM'.
     DATA mt_kit_src   TYPE tt_d_line.
     DATA mv_kit_read  TYPE abap_bool.
+    " this report was replaced by the version on GitHub in this run: the old code still runs - stop
+    DATA mv_kit_replaced TYPE abap_bool.
     DATA mv_kit_error TYPE string.
     DATA mv_started   TYPE timestampl.
     DATA mv_run_id    TYPE sysuuid_x16.
@@ -1124,6 +1128,7 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS find_deployer IMPORTING i_kind TYPE string.
     " the kit itself: this report against GitHub, its package P_KITPKG (abapGit repository P_KITURL)
     METHODS kit_state RETURNING VALUE(r) TYPE string.
+    METHODS replace_kit IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS kit_url RETURNING VALUE(r) TYPE string.
     METHODS find_kit.
     METHODS kit_package_state RETURNING VALUE(r) TYPE string.
@@ -1686,6 +1691,14 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     INSERT LINES OF lt_history INTO mt_issues INDEX 1.
+    " a root package from an earlier screen or a caller that is not the descriptor's: the run built
+    " or removed another tree than the descriptor describes
+    IF p_all <> lcl_descriptor=>gs-root_package.
+      add( i_prio = 1 i_kind = c_struct i_category = 'KIT_CHECK' i_object = 'DEVC' i_name = CONV #( p_all )
+           i_warn = abap_true
+           i_info = |Root package { p_all } differs from rootPackage { lcl_descriptor=>gs-root_package } of the | &&
+                    |installation descriptor ({ lcl_descriptor=>gv_source }) - check P_ALL| ).
+    ENDIF.
 
     " log rows of several rounds: each message once
     DATA lt_seen TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
@@ -2050,7 +2063,9 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD fix_all.
     " the kit's package first: the launchpad and SU24 steps (install and uninstall) call its app deployer
-    LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_kit>) WHERE category = 'KIT_UPDATE' AND action IS NOT INITIAL.
+    " (KIT_OUTDATED, the report itself, comes alone: then nothing else is detected)
+    LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_kit>)
+         WHERE ( category = 'KIT_OUTDATED' OR category = 'KIT_UPDATE' ) AND action IS NOT INITIAL.
       fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_kit> ).
     ENDLOOP.
 
@@ -2396,9 +2411,10 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'DEPLOYER'       THEN `Hint only: the app deployer ZAIK_APP_DEPLOYER is missing. It comes with the kit's local ` &&
                                  `package P_KITPKG (step KIT_UPDATE); the launchpad and SU24 steps run in it.`
       WHEN 'KIT_OUTDATED'   THEN `Stop: this report differs from installer/zaik_install_and_repair.abap on GitHub (branch ` &&
-                                 `main, or P_KITSRC). It does not replace itself while it runs: copy the new version over ` &&
-                                 `the report (SE38/ADT, it stays where it is, e.g. $TMP), activate, run again. ` &&
-                                 `Switch off: P_KITCHK = space.`
+                                 `main, or P_KITSRC). The step (safe) checks the syntax of that version and writes it over ` &&
+                                 `this report (INSERT REPORT; it stays where it is, e.g. $TMP, no request); nothing else ` &&
+                                 `runs - start the report again. A version with syntax errors is not written. Undo: the ` &&
+                                 `previous version from GitHub. Switch off: P_KITCHK = space.`
       WHEN 'KIT_CHECK'      THEN `Warning: the version of the kit on GitHub could not be read - this report was not ` &&
                                  `compared and runs as it is.`
       WHEN 'KIT_UPDATE'     THEN `Creates the local package P_KITPKG ($ZAIK, below $TMP) if missing, registers the kit's ` &&
@@ -3325,6 +3341,37 @@ CLASS lcl_kit IMPLEMENTATION.
   ENDMETHOD.
 
 
+  METHOD replace_kit.
+    " the version on GitHub over this report: syntax check first, INSERT REPORT (the report keeps its
+    " package and attributes). The running code stays the old one - the run stops (MV_KIT_REPLACED)
+    DATA lv_message TYPE string.
+    DATA lv_line    TYPE i.
+    DATA lv_word    TYPE string.
+    IF mt_kit_src IS INITIAL.
+      r = |ERROR: version on GitHub not read{ COND string( WHEN mv_kit_error IS NOT INITIAL THEN |: { mv_kit_error }| ) }|.
+      RETURN.
+    ENDIF.
+    DATA(lv_prog) = CONV progname( c_kit ).
+    SYNTAX-CHECK FOR mt_kit_src MESSAGE lv_message LINE lv_line WORD lv_word PROGRAM lv_prog.
+    IF sy-subrc <> 0.
+      r = |ERROR: version on GitHub has a syntax error in line { lv_line }: { lv_message } - not written|.
+      RETURN.
+    ENDIF.
+    IF i_test = abap_true.
+      r = |Write the version on GitHub ({ lines( mt_kit_src ) } lines, syntax OK) over { c_kit }, then stop|.
+      RETURN.
+    ENDIF.
+    INSERT REPORT lv_prog FROM mt_kit_src.
+    IF sy-subrc <> 0.
+      r = |ERROR: INSERT REPORT { c_kit } rc { sy-subrc }|.
+      RETURN.
+    ENDIF.
+    COMMIT WORK.
+    mv_kit_replaced = abap_true.
+    r = |Replaced by the version on GitHub ({ lines( mt_kit_src ) } lines) - start { c_kit } again|.
+  ENDMETHOD.
+
+
   METHOD kit_package_state.
     " what the kit's own package needs: empty = registered and equal to GitHub
     IF package_exists( p_kitpkg ) = abap_false.
@@ -3355,14 +3402,20 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD find_kit.
-    " KIT_OUTDATED: this report must be the version on GitHub - it does not replace itself while it
-    " runs. Copy the new version, then run again
+    " KIT_OUTDATED: this report must be the version on GitHub. The step replaces the source (after a
+    " syntax check); the code of this run stays the old one, so the run stops and is started again
+    IF mv_kit_replaced = abap_true.
+      add( i_prio = 0 i_kind = c_install i_category = 'KIT_OUTDATED' i_object = 'PROG' i_name = CONV #( c_kit )
+           i_info = |{ c_kit } was replaced by the version on GitHub in this run: start it again| ).
+      RETURN.
+    ENDIF.
     IF p_kitchk = abap_true.
       DATA(lv_state) = kit_state( ).
       IF lv_state IS NOT INITIAL.
         add( i_prio = 0 i_kind = c_install i_category = 'KIT_OUTDATED' i_object = 'PROG' i_name = CONV #( c_kit )
              i_info = |{ c_kit } differs from { COND string( WHEN p_kitsrc IS NOT INITIAL THEN p_kitsrc ELSE c_kit_url ) }: | &&
-                      |copy that version over this report (SE38/ADT), activate, run again| ).
+                      |the step writes that version over this report, then start it again|
+             i_action = 'Replace with the GitHub version' ).
         RETURN.
       ELSEIF mv_kit_error IS NOT INITIAL.
         add( i_kind = c_install i_category = 'KIT_CHECK' i_object = 'PROG' i_name = CONV #( c_kit ) i_warn = abap_true
@@ -3785,6 +3838,16 @@ CLASS lcl_kit IMPLEMENTATION.
            i_info = |The repositories contain service bindings (e.g. { lv_srvb }), the installation descriptor | &&
                     |names no package for Fiori and authorization content (fioriAuthContent): publishing creates | &&
                     |service groups and SU22 values in the repository packages, the next pull stops on them| ).
+    ELSE.
+      " first installation: no object in the system yet, but the descriptor names service bindings
+      LOOP AT lcl_descriptor=>gs-apps INTO DATA(ls_app) WHERE service_binding IS NOT INITIAL.
+        add( i_prio = 1 i_kind = c_struct i_category = 'FAC_MISSING' i_object = 'SRVB'
+             i_name = CONV #( ls_app-service_binding ) i_warn = abap_true
+             i_info = |The installation descriptor names service bindings (apps, e.g. { ls_app-service_binding }) | &&
+                      |but no package for Fiori and authorization content (fioriAuthContent): publishing creates | &&
+                      |service groups and SU22 values in the repository packages, the next pull stops on them| ).
+        EXIT.
+      ENDLOOP.
     ENDIF.
     IF repo_selected( ) = abap_true AND abapgit_installed( ) = abap_false.
       add( i_prio = 0 i_kind = c_install i_category = 'ABAPGIT_ABSENT' i_object = 'CLAS'
@@ -5858,6 +5921,8 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = delete_worklist( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'KIT_UPDATE'.
         lv_result = update_kit_package( i_test ).
+      WHEN 'KIT_OUTDATED'.
+        lv_result = replace_kit( i_test ).
       WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING' OR 'SU24_UPDATE' OR 'ROLE_UPDATE' OR 'BCAT_UPDATE' OR 'USER_ASSIGN'.
         lv_result = deployer_item( i_category = cs_issue-category i_object = cs_issue-object
                                    i_name = cs_issue-obj_name i_test = i_test ).

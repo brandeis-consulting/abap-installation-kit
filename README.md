@@ -32,8 +32,9 @@ Requirements: an on-premise or private cloud ABAP system (tested on S/4HANA 2023
 
 **Update the kit:** the kit compares itself with
 [`installer/zaik_install_and_repair.abap`](installer/zaik_install_and_repair.abap) on GitHub. If they differ, it
-stops with `KIT_OUTDATED` (it never overwrites itself while it runs): paste the new version over the old one,
-activate, start again.
+stops with `KIT_OUTDATED`. The step (safe, runs in a real run) checks the syntax of the GitHub version, writes
+it over the report and stops the run – start the report again. Without the step: paste the new version over
+the old one, activate, start again. `P_KITCHK = space` switches the comparison off.
 
 ## Use it – example ABAP Processing Center
 
@@ -85,10 +86,17 @@ SUBMIT zaik_install_and_repair
   WITH p_test   = abap_false
   WITH p_force  = abap_true      " do everything needed (or: p_safe + s_go for chosen critical categories)
   WITH s_repo   = ...            " optional repositories by name, e.g. DEMOS
+  WITH p_lpdev  = abap_true      " exactly one stage: p_lpdev, p_lpbas or p_lpusr
+  WITH p_lpbas  = abap_false
+  WITH p_lpusr  = abap_false
   WITH p_nodisp = abap_true
   AND RETURN.
 IMPORT issues = lt_issues FROM MEMORY ID 'ZAIK_INSTALL_AND_REPAIR'.
 ```
+
+Radio buttons: pass all of a group. `SUBMIT` keeps the default of a button that is not passed, so
+`WITH p_lpusr = abap_true` alone leaves `p_lpdev` set too and the report stops with "More than one radio
+button is active" (same for `p_inst` / `p_uninst`).
 
 ## Use it for your own project
 
