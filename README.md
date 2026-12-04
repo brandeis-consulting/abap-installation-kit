@@ -157,8 +157,10 @@ What the kit does with it:
   missing, has the wrong type, does not reach github.com (SSL: STRUST, client `ANONYM`) or GitHub refuses it
   (HTTP 401/403/404: token invalid, expired or without access to the repository).
 - `GIT_EXIT` creates abapGit's user exit `ZCL_ABAPGIT_USER_EXIT` in `$TMP` (abapGit's own class API, not
-  transported): abapGit then sends every request to `github.com` through the destination – the kit's pulls and
-  abapGit's own screens, without login popup. abapGit calls exactly this class name, so there is one per system:
+  transported): abapGit then sends the requests for the repositories of the descriptor through the destination –
+  the kit's pulls and abapGit's own screens, without login popup. Every other repository (e.g. public ones of other
+  products) stays without login, so an expired token cannot stop them. A later private product with the same
+  destination adds its repositories to the exit's list. abapGit calls exactly this class name, so there is one per system:
   an exit the kit created for another destination is adapted, a foreign exit is never changed – the finding names
   the line to add to its method `CREATE_HTTP_CLIENT`. Remove it by deleting the class (SE24); without the
   destination abapGit works as before.

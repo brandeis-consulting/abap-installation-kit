@@ -1269,9 +1269,16 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS abapgit_installed RETURNING VALUE(r) TYPE abap_bool.
     METHODS git_credentials EXPORTING e_user TYPE string e_token TYPE string.
     "! private repositories (P_GITDST): destination usable (GIT_DEST), abapGit exit routes to it (GIT_EXIT)
-    METHODS find_git_login.
-    METHODS git_exit_source RETURNING VALUE(rt) TYPE string_table.
+    METHODS find_git_login IMPORTING it_urls     TYPE string_table
+                                     i_dest_test TYPE abap_bool DEFAULT abap_true.
+    "! repository URL as the exit compares it: https://github.com/owner/name, lower case
+    METHODS git_url IMPORTING i_url TYPE csequence RETURNING VALUE(r) TYPE string.
+    "! repositories the kit's exit routes through the destination (loaded version of the class)
+    METHODS git_exit_repos RETURNING VALUE(rt) TYPE string_table.
+    METHODS git_exit_source IMPORTING it_repos TYPE string_table RETURNING VALUE(rt) TYPE string_table.
     METHODS create_git_exit IMPORTING i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
+    "! private repositories of this run (entry repository, then those of the descriptor)
+    DATA mt_git_urls TYPE string_table.
     METHODS git_pool RETURNING VALUE(r) TYPE program.
     METHODS find_repositories.
     METHODS find_inactive.
@@ -1599,12 +1606,13 @@ CLASS lcl_kit IMPLEMENTATION.
                   `external server) - host github.com, port 443, SSL active (certificate ANONYM), basic ` &&
                   `authentication with your GitHub user and a token with read access to the repositories of ` &&
                   `the descriptor (fine-grained, read-only, with an expiry date) as password. The kit tests ` &&
-                  `the destination (GIT_DEST) and makes abapGit use it for github.com: its user exit ` &&
+                  `the destination (GIT_DEST) and makes abapGit use it for the repositories of the ` &&
+                  `descriptor only (other repositories stay without login): its user exit ` &&
                   `ZCL_ABAPGIT_USER_EXIT, created in $TMP if there is none (GIT_EXIT). The installation ` &&
                   `descriptor is then read through abapGit. Public repositories need no destination.`.
         lv_critical = `No. The token stays in the SAP secure store of the destination: nobody can read it back, ` &&
                       `it is neither on the screen nor in a variant. The exit affects abapGit for all users: ` &&
-                      `requests to github.com go through the destination.`.
+                      `requests for the listed repositories go through the destination.`.
         lv_reversible = `Yes: delete the class ZCL_ABAPGIT_USER_EXIT (SE24) and the destination (SM59).`.
         lv_transport = `Not transported: the exit is local ($TMP), destinations are maintained per system.`.
       WHEN 'P_FORCE'.
@@ -1678,7 +1686,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " private repositories: the descriptor is read through abapGit, which needs the destination
     " and its exit first - both before anything else
     IF p_gitdst IS NOT INITIAL.
-      find_git_login( ).
+      find_git_login( VALUE #( ( CONV #( p_url ) ) ) ).
       LOOP AT mt_issues ASSIGNING FIELD-SYMBOL(<ls_git>) WHERE category = 'GIT_EXIT' AND action IS NOT INITIAL.
         IF p_test = abap_false.
           mv_executed = abap_true.
@@ -1710,6 +1718,20 @@ CLASS lcl_kit IMPLEMENTATION.
     ELSE.
       " role and business catalog are proposed here only when no screen proposed them
       apply_defaults( xsdbool( gv_desc_url IS INITIAL ) ).
+    ENDIF.
+    " private repositories: every repository of the descriptor through the destination (the entry
+    " repository was enough to read the descriptor)
+    IF p_gitdst IS NOT INITIAL.
+      find_git_login( it_urls     = VALUE #( FOR ls_git_repo IN lcl_descriptor=>gs-repositories
+                                             ( CONV #( ls_git_repo-url ) ) )
+                      i_dest_test = abap_false ).
+      LOOP AT mt_issues ASSIGNING <ls_git> WHERE category = 'GIT_EXIT' AND action IS NOT INITIAL
+                                              AND status <> c_done.
+        IF p_test = abap_false.
+          mv_executed = abap_true.
+        ENDIF.
+        fix( EXPORTING i_test = p_test CHANGING cs_issue = <ls_git> ).
+      ENDLOOP.
     ENDIF.
     IF lv_dialog = abap_true.
       IF start_dialog( ) = abap_false.
@@ -2429,10 +2451,11 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `password. The kit tests it with a read of the entry repository; fix the destination ` &&
                                  `in SM59 (or renew the token), then run again. Nothing is changed.`
       WHEN 'GIT_EXIT'       THEN `Creates the abapGit user exit ZCL_ABAPGIT_USER_EXIT in $TMP (abapGit's own class API): ` &&
-                                 `abapGit then sends every request to github.com through the destination P_GITDST, for ` &&
-                                 `all users (pull, and abapGit's own screens without login popup); without the destination ` &&
-                                 `abapGit works as before. Only when there is no exit yet, or the kit created it for ` &&
-                                 `another destination - a foreign exit is never changed (hint with the code to add). ` &&
+                                 `abapGit then sends the requests for the repositories of the descriptor through the ` &&
+                                 `destination P_GITDST, for all users (pull, and abapGit's own screens without login ` &&
+                                 `popup); every other repository stays without login (an expired token cannot stop ` &&
+                                 `public ones). Only when there is no exit yet, or the kit's exit lacks a repository ` &&
+                                 `(it is extended) or uses another destination - a foreign exit is never changed (hint). ` &&
                                  `Not transported; reversible: delete the class in SE24.`
       WHEN 'ROOT_LANG'      THEN `Hint only: the root package must be ABAP for Cloud Development, otherwise new ` &&
                                  `subpackages inherit Standard ABAP. The root package belongs to the customer, the kit ` &&
@@ -5106,7 +5129,18 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_dest) = CONV rfcdest( to_upper( condense( p_gitdst ) ) ).
     DATA(lv_setup) = `(type G, host github.com, port 443, SSL active with ANONYM, basic authentication: GitHub user, ` &&
                      `token with read access as password)`.
-
+    " only these repositories go through the destination - public ones (e.g. of other products)
+    " stay without login, so an expired token cannot stop them
+    LOOP AT it_urls INTO DATA(lv_url).
+      DATA(lv_norm) = git_url( lv_url ).
+      IF lv_norm CP 'https://github.com/*' AND NOT line_exists( mt_git_urls[ table_line = lv_norm ] ).
+        APPEND lv_norm TO mt_git_urls.
+      ENDIF.
+    ENDLOOP.
+    IF i_dest_test = abap_false.
+      SELECT SINGLE rfcdest FROM rfcdes WHERE rfcdest = @lv_dest INTO @DATA(lv_known).
+      CHECK sy-subrc = 0.
+    ELSE.
     SELECT SINGLE rfctype FROM rfcdes WHERE rfcdest = @lv_dest INTO @DATA(lv_type).
     DATA(lv_found) = xsdbool( sy-subrc = 0 ).
     IF lv_found = abap_false OR lv_type <> 'G'.
@@ -5155,6 +5189,7 @@ CLASS lcl_kit IMPLEMENTATION.
         RETURN.
       ENDIF.
     ENDIF.
+    ENDIF.
 
     " abapGit's user exit: none yet -> the kit creates it; the kit's own for another destination ->
     " adapted; a foreign one is never changed. Prio 1: blocks only while open - prio 0 would block the
@@ -5170,35 +5205,91 @@ CLASS lcl_kit IMPLEMENTATION.
     SELECT SINGLE attvalue FROM seocompodf
       WHERE clsname = @c_git_exit AND cmpname = 'C_DESTINATION' INTO @DATA(lv_value).
     IF lv_text CP 'ZAIK*'.
+      DATA(lt_have) = git_exit_repos( ).
+      DATA(lv_missing) = ``.
+      LOOP AT mt_git_urls INTO DATA(lv_need).
+        IF NOT line_exists( lt_have[ table_line = lv_need ] ).
+          lv_missing = |{ lv_missing } { lv_need }|.
+        ENDIF.
+      ENDLOOP.
       IF lv_value NS |'{ lv_dest }'|.
         add( i_prio = 1 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
              i_info = |abapGit user exit of the kit uses destination { lv_value }, not { lv_dest }|
+             i_action = 'Adapt abapGit exit ($TMP)' ).
+      ELSEIF lv_missing IS NOT INITIAL.
+        add( i_prio = 1 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
+             i_info = |abapGit user exit of the kit does not route{ lv_missing } through { lv_dest }|
              i_action = 'Adapt abapGit exit ($TMP)' ).
       ENDIF.
     ELSEIF lv_value NS |'{ lv_dest }'|.
       add( i_prio = 0 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
            i_info = |Own abapGit user exit ({ lv_text }): the kit does not change it - in its method | &&
-                    |CREATE_HTTP_CLIENT return cl_http_client=>create_by_destination( '{ lv_dest }' ) for github.com| ).
+                    |CREATE_HTTP_CLIENT return cl_http_client=>create_by_destination( '{ lv_dest }' ) for the | &&
+                    |private repositories| ).
     ENDIF.
+  ENDMETHOD.
+
+
+  METHOD git_url.
+    r = to_lower( condense( CONV string( i_url ) ) ).
+    IF r CP '*/'.
+      r = substring( val = r len = strlen( r ) - 1 ).
+    ENDIF.
+    IF r CP '*.git'.
+      r = substring( val = r len = strlen( r ) - 4 ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD git_exit_repos.
+    " the list of the loaded class: after a change in this run the run itself extends it (CREATE_GIT_EXIT)
+    FIELD-SYMBOLS <lt_repos> TYPE string_table.
+    TRY.
+        ASSIGN (|{ c_git_exit }=>GT_REPOS|) TO <lt_repos>.
+        IF sy-subrc = 0.
+          rt = <lt_repos>.
+        ENDIF.
+      CATCH cx_root ##CATCH_ALL.
+        CLEAR rt.   " exit of an earlier kit version without list
+    ENDTRY.
   ENDMETHOD.
 
 
   METHOD git_exit_source.
     DATA(lv_dest) = to_upper( condense( CONV string( p_gitdst ) ) ).
     rt = VALUE #(
-      ( `"! abapGit user exit, generated by ZAIK_INSTALL_AND_REPAIR (GIT_EXIT): requests to github.com go` )
-      ( `"! through the SM59 destination C_DESTINATION - the GitHub token stays in the SAP secure store.` )
-      ( `"! Without the destination abapGit works as before. Remove: delete this class (SE24).` )
+      ( `"! abapGit user exit, generated by ZAIK_INSTALL_AND_REPAIR (GIT_EXIT): requests to the private` )
+      ( `"! repositories GT_REPOS go through the SM59 destination C_DESTINATION - the GitHub token stays in` )
+      ( `"! the SAP secure store. Every other repository (public ones) without login, as without the exit.` )
+      ( `"! Remove: delete this class (SE24).` )
       ( `CLASS zcl_abapgit_user_exit DEFINITION PUBLIC FINAL CREATE PUBLIC.` )
       ( `  PUBLIC SECTION.` )
       ( `    INTERFACES zif_abapgit_exit.` )
       ( |    CONSTANTS c_destination TYPE rfcdest VALUE '{ lv_dest }'.| )
+      ( `    "! repositories routed through the destination (https://github.com/owner/name, lower case)` )
+      ( `    CLASS-DATA gt_repos TYPE string_table.` )
+      ( `    CLASS-METHODS class_constructor.` )
       ( `ENDCLASS.` )
       ( `` )
       ( `CLASS zcl_abapgit_user_exit IMPLEMENTATION.` )
+      ( `  METHOD class_constructor.` )
+      ( `    gt_repos = VALUE #(` ) ).
+    LOOP AT it_repos INTO DATA(lv_repo).
+      APPEND |      ( `{ lv_repo }` )| TO rt.
+    ENDLOOP.
+    APPEND LINES OF VALUE string_table(
+      ( `    ).` )
+      ( `  ENDMETHOD.` )
       ( `  METHOD zif_abapgit_exit~create_http_client.` )
-      ( `    FIND PCRE '^https?://github\.com[/:]' IN iv_url IGNORING CASE.` )
-      ( `    CHECK sy-subrc = 0.` )
+      ( `    DATA(lv_url) = to_lower( condense( iv_url ) ).` )
+      ( `    IF lv_url CP '*/'.` )
+      ( `      lv_url = substring( val = lv_url len = strlen( lv_url ) - 1 ).` )
+      ( `    ENDIF.` )
+      ( `    IF lv_url CP '*.git'.` )
+      ( `      lv_url = substring( val = lv_url len = strlen( lv_url ) - 4 ).` )
+      ( `    ENDIF.` )
+      ( `    CHECK line_exists( gt_repos[ table_line = lv_url ] ).` ) ) TO rt.
+    APPEND LINES OF VALUE string_table(
       ( `    SELECT SINGLE rfcdest FROM rfcdes WHERE rfcdest = @c_destination AND rfctype = 'G'` )
       ( `      INTO @DATA(lv_destination).` )
       ( `    CHECK sy-subrc = 0.` )
@@ -5208,7 +5299,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ( `    IF sy-subrc <> 0.` )
       ( `      zcx_abapgit_exception=>raise( |SM59 destination { lv_destination } not usable (rc { sy-subrc })| ).` )
       ( `    ENDIF.` )
-      ( `  ENDMETHOD.` ) ).
+      ( `  ENDMETHOD.` ) ) TO rt.
     " the other methods of the interface: empty (abapGit then uses its defaults)
     SELECT cmpname FROM seocompo
       WHERE clsname = 'ZIF_ABAPGIT_EXIT' AND cmptype = '1' AND cmpname <> 'CREATE_HTTP_CLIENT'
@@ -5229,11 +5320,20 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA ls_key   TYPE seoclskey.
     DATA lt_objects TYPE tt_inactive.
     DATA(lv_dest) = to_upper( condense( CONV string( p_gitdst ) ) ).
+    " the repositories of the kit's exit so far (other products) and those of this run
+    DATA(lt_repos) = git_exit_repos( ).
+    LOOP AT mt_git_urls INTO DATA(lv_need).
+      IF NOT line_exists( lt_repos[ table_line = lv_need ] ).
+        APPEND lv_need TO lt_repos.
+      ENDIF.
+    ENDLOOP.
+    SORT lt_repos.
+    DATA(lv_list) = concat_lines_of( table = lt_repos sep = `, ` ).
     IF i_test = abap_true.
-      r = |Create class { c_git_exit } in $TMP: abapGit reads github.com through destination { lv_dest }|.
+      r = |Create or adapt class { c_git_exit } in $TMP: through destination { lv_dest }: { lv_list }|.
       RETURN.
     ENDIF.
-    DATA(lt_source) = git_exit_source( ).
+    DATA(lt_source) = git_exit_source( lt_repos ).
     ls_props-clsname  = c_git_exit.
     ls_props-langu    = sy-langu.
     ls_props-descript = |ZAIK: abapGit exit, GitHub via SM59 { lv_dest }|.
@@ -5275,8 +5375,26 @@ CLASS lcl_kit IMPLEMENTATION.
       COMMIT WORK.
     ENDIF.
     SELECT COUNT(*) FROM dwinactiv WHERE obj_name LIKE 'ZCL_ABAPGIT_USER_EXIT%'.
-    r = COND #( WHEN sy-dbcnt > 0 THEN |ERROR: { c_git_exit } created but still inactive - activate it in SE24|
-                ELSE |Class { c_git_exit } active in $TMP: abapGit reads github.com through destination { lv_dest }| ).
+    IF sy-dbcnt > 0.
+      r = |ERROR: { c_git_exit } created but still inactive - activate it in SE24|.
+      RETURN.
+    ENDIF.
+    " this session keeps the class version it loaded before (e.g. while reading the descriptor):
+    " extend its list, so the new repositories go through the destination in this run already
+    FIELD-SYMBOLS <lt_live> TYPE string_table.
+    TRY.
+        ASSIGN (|{ c_git_exit }=>GT_REPOS|) TO <lt_live>.
+        IF sy-subrc = 0.
+          LOOP AT lt_repos INTO lv_need.
+            IF NOT line_exists( <lt_live>[ table_line = lv_need ] ).
+              APPEND lv_need TO <lt_live>.
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
+      CATCH cx_root ##CATCH_ALL.
+        CLEAR r.   " loaded version of an earlier kit without list: routes every github.com request
+    ENDTRY.
+    r = |Class { c_git_exit } active in $TMP: through destination { lv_dest }: { lv_list }|.
   ENDMETHOD.
 
 
