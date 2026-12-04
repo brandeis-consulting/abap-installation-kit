@@ -5329,9 +5329,10 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     SORT lt_repos.
-    DATA(lv_list) = concat_lines_of( table = lt_repos sep = `, ` ).
+    " the result names only the number: a repository name may contain "error" (error-center), and a
+    " result with ERROR (any case) counts as failed
     IF i_test = abap_true.
-      r = |Create or adapt class { c_git_exit } in $TMP: through destination { lv_dest }: { lv_list }|.
+      r = |Create or adapt class { c_git_exit } in $TMP: through destination { lv_dest } for { lines( lt_repos ) } private repositor(y/ies)|.
       RETURN.
     ENDIF.
     DATA(lt_source) = git_exit_source( lt_repos ).
@@ -5396,7 +5397,7 @@ CLASS lcl_kit IMPLEMENTATION.
       CATCH cx_root ##CATCH_ALL.
         CLEAR r.   " loaded version of an earlier kit without list: routes every github.com request
     ENDTRY.
-    r = |Class { c_git_exit } active in $TMP: through destination { lv_dest }: { lv_list }|.
+    r = |Class { c_git_exit } active in $TMP: through destination { lv_dest } for { lines( lt_repos ) } private repositor(y/ies)|.
   ENDMETHOD.
 
 
