@@ -5245,7 +5245,8 @@ CLASS lcl_kit IMPLEMENTATION.
     " the list of the loaded class: after a change in this run the run itself extends it (CREATE_GIT_EXIT)
     FIELD-SYMBOLS <lt_repos> TYPE string_table.
     TRY.
-        ASSIGN (|{ c_git_exit }=>GT_REPOS|) TO <lt_repos>.
+        DATA(lv_attr) = |{ c_git_exit }=>GT_REPOS|.
+        ASSIGN (lv_attr) TO <lt_repos>.
         IF sy-subrc = 0.
           rt = <lt_repos>.
         ENDIF.
@@ -5383,7 +5384,8 @@ CLASS lcl_kit IMPLEMENTATION.
     " extend its list, so the new repositories go through the destination in this run already
     FIELD-SYMBOLS <lt_live> TYPE string_table.
     TRY.
-        ASSIGN (|{ c_git_exit }=>GT_REPOS|) TO <lt_live>.
+        DATA(lv_attr) = |{ c_git_exit }=>GT_REPOS|.
+        ASSIGN (lv_attr) TO <lt_live>.
         IF sy-subrc = 0.
           LOOP AT lt_repos INTO lv_need.
             IF NOT line_exists( <lt_live>[ table_line = lv_need ] ).
