@@ -5157,10 +5157,11 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
 
     " abapGit's user exit: none yet -> the kit creates it; the kit's own for another destination ->
-    " adapted; a foreign one is never changed
+    " adapted; a foreign one is never changed. Prio 1: blocks only while open - prio 0 would block the
+    " whole run even after the exit was created
     SELECT SINGLE clsname FROM seoclass WHERE clsname = @c_git_exit INTO @DATA(lv_exit).
     IF sy-subrc <> 0.
-      add( i_prio = 0 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
+      add( i_prio = 1 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
            i_info = |No abapGit user exit: abapGit would read the private repositories without the destination { lv_dest }|
            i_action = 'Create abapGit exit ($TMP)' ).
       RETURN.
@@ -5170,7 +5171,7 @@ CLASS lcl_kit IMPLEMENTATION.
       WHERE clsname = @c_git_exit AND cmpname = 'C_DESTINATION' INTO @DATA(lv_value).
     IF lv_text CP 'ZAIK*'.
       IF lv_value NS |'{ lv_dest }'|.
-        add( i_prio = 0 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
+        add( i_prio = 1 i_kind = c_install i_category = 'GIT_EXIT' i_object = 'CLAS' i_name = CONV #( c_git_exit )
              i_info = |abapGit user exit of the kit uses destination { lv_value }, not { lv_dest }|
              i_action = 'Adapt abapGit exit ($TMP)' ).
       ENDIF.
