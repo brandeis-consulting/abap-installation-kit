@@ -1004,6 +1004,7 @@ CLASS lcl_kit DEFINITION FINAL.
                c_open    TYPE c LENGTH 4 VALUE '@5C@',
                c_done    TYPE c LENGTH 4 VALUE '@5B@',
                c_tested  TYPE c LENGTH 4 VALUE '@5D@',
+               c_failed  TYPE c LENGTH 4 VALUE '@03@',    " repair failed: set by FAIL( ), never read from the result text
                c_hint    TYPE c LENGTH 4 VALUE '@0S@',    " information, nothing to do
                c_ok      TYPE c LENGTH 4 VALUE '@01@',    " checked and fine (a hint without anything to do)
                c_warn    TYPE c LENGTH 4 VALUE '@AH@',    " works, but a function fails until someone acts (outside the kit)
@@ -1032,6 +1033,7 @@ CLASS lcl_kit DEFINITION FINAL.
     DATA mv_pool       TYPE program.
     DATA mv_pool_error TYPE string.
     DATA mv_critical   TYPE abap_bool.   " a critical repair with go is running
+    DATA mv_failed     TYPE abap_bool.   " a repair of the running FIX( ) failed (set by FAIL( ))
     DATA ms_content       TYPE ty_content.
     DATA mv_content_read  TYPE abap_bool.
     DATA mv_content_error TYPE string.
@@ -1148,6 +1150,7 @@ CLASS lcl_kit DEFINITION FINAL.
              action   TYPE string,
              follow   TYPE abap_bool,
              result   TYPE string,
+             failed   TYPE abap_bool,   " the action failed (explicit, not read from RESULT)
            END OF ty_d_row,
            tt_d_row  TYPE STANDARD TABLE OF ty_d_row WITH EMPTY KEY,
            ty_d_line TYPE c LENGTH 255,
@@ -1320,6 +1323,7 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS status_text IMPORTING is_issue TYPE ty_issue RETURNING VALUE(r) TYPE string.
     " the row reports an error that is still there (not one a later round resolved)
     METHODS is_error IMPORTING is_issue TYPE ty_issue RETURNING VALUE(r) TYPE abap_bool.
+    METHODS fail IMPORTING i_text TYPE csequence RETURNING VALUE(r) TYPE string.
     METHODS save.
 
     METHODS display.
@@ -1802,8 +1806,9 @@ CLASS lcl_kit IMPLEMENTATION.
            i_info = `Pull or uninstall ran: gateway cache and UI5 app index refreshed`
            i_action = 'Refresh caches (SAP reports)' ).
       ASSIGN mt_issues[ lines( mt_issues ) ] TO FIELD-SYMBOL(<ls_cache>).
+      CLEAR mv_failed.
       <ls_cache>-result = refresh_caches( ).
-      <ls_cache>-status = COND #( WHEN <ls_cache>-result CS 'ERROR' THEN c_open ELSE c_done ).
+      <ls_cache>-status = COND #( WHEN mv_failed = abap_true THEN c_failed ELSE c_done ).
     ENDIF.
     " earlier rounds: kept unless the last round has a row for the same finding (no doubles). An
     " error of an earlier round whose finding the last round no longer has was resolved by a later
@@ -3279,7 +3284,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF lv_error IS NOT INITIAL.
       lv_errors = |{ lv_errors } / { lv_error }|.
     ENDIF.
-    LOOP AT lt_rows INTO DATA(ls_row) WHERE result CS 'ERROR'.
+    LOOP AT lt_rows INTO DATA(ls_row) WHERE failed = abap_true.
       lv_errors = |{ lv_errors } / { ls_row-object } { ls_row-obj_name }: { ls_row-result }|.
       IF ls_row-category = 'UNINST_ROLE' OR ls_row-category = 'UNINST_MENU' OR ls_row-category = 'UNINST_BCAT'
       OR ls_row-category = 'UNINST_USER'.
@@ -3289,7 +3294,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     DATA(lv_after) = lp_leftovers( lv_package ).
     r = COND #( WHEN lv_after IS INITIAL AND lv_basis_error = abap_false THEN |Deleted: { lv_before }|
-                ELSE |ERROR: left { lv_after }{ lv_errors }| ).
+                ELSE fail( |ERROR: left { lv_after }{ lv_errors }| ) ).
   ENDMETHOD.
 
 
@@ -3384,8 +3389,15 @@ CLASS lcl_kit IMPLEMENTATION.
         e_error = |{ c_deployer }: { exception_text( lx_submit ) }|.
         RETURN.
     ENDTRY.
-    IMPORT rows = et_rows FROM MEMORY ID c_deployer.
-    IF sy-subrc <> 0.
+    DATA(lv_imported) = abap_false.
+    TRY.
+        IMPORT rows = et_rows FROM MEMORY ID c_deployer.
+        lv_imported = xsdbool( sy-subrc = 0 ).
+      CATCH cx_sy_import_mismatch_error.
+        " a deployer older than the kit (rows without FAILED)
+        CLEAR et_rows.
+    ENDTRY.
+    IF lv_imported = abap_false.
       e_error = |{ c_deployer } returned no result (older version? pull package { p_kitpkg }, KIT_UPDATE)|.
     ENDIF.
     FREE MEMORY ID c_deployer.
@@ -3401,12 +3413,12 @@ CLASS lcl_kit IMPLEMENTATION.
               IMPORTING et_rows    = DATA(lt_rows)
                         e_error    = DATA(lv_error) ).
     IF lv_error IS NOT INITIAL.
-      r = |ERROR: { lv_error }|.
+      r = fail( |ERROR: { lv_error }| ).
       RETURN.
     ENDIF.
     READ TABLE lt_rows INTO DATA(ls_row) WITH KEY category = CONV #( i_category ).
     IF sy-subrc = 0.
-      r = ls_row-result.
+      r = COND #( WHEN ls_row-failed = abap_true THEN fail( ls_row-result ) ELSE ls_row-result ).
       RETURN.
     ENDIF.
     " the step of the finding was skipped: the user lacks authorizations of SAP's APIs
@@ -3415,7 +3427,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                                       ELSE `Developer` ) } |.
     LOOP AT lt_rows INTO ls_row WHERE category = 'NO_AUTH'.
       IF ls_row-info CS lv_step.
-        r = |ERROR: { ls_row-info }|.
+        r = fail( |ERROR: { ls_row-info }| ).
         RETURN.
       ENDIF.
     ENDLOOP.
@@ -3491,13 +3503,13 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA lv_line    TYPE i.
     DATA lv_word    TYPE string.
     IF mt_kit_src IS INITIAL.
-      r = |ERROR: version on GitHub not read{ COND string( WHEN mv_kit_error IS NOT INITIAL THEN |: { mv_kit_error }| ) }|.
+      r = fail( |ERROR: version on GitHub not read{ COND string( WHEN mv_kit_error IS NOT INITIAL THEN |: { mv_kit_error }| ) }| ).
       RETURN.
     ENDIF.
     DATA(lv_prog) = CONV progname( c_kit ).
     SYNTAX-CHECK FOR mt_kit_src MESSAGE lv_message LINE lv_line WORD lv_word PROGRAM lv_prog.
     IF sy-subrc <> 0.
-      r = |ERROR: version on GitHub has a syntax error in line { lv_line }: { lv_message } - not written|.
+      r = fail( |ERROR: version on GitHub has a syntax error in line { lv_line }: { lv_message } - not written| ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -3506,7 +3518,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     INSERT REPORT lv_prog FROM mt_kit_src.
     IF sy-subrc <> 0.
-      r = |ERROR: INSERT REPORT { c_kit } rc { sy-subrc }|.
+      r = fail( |ERROR: INSERT REPORT { c_kit } rc { sy-subrc }| ).
       RETURN.
     ENDIF.
     COMMIT WORK.
@@ -3523,7 +3535,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     IF repo_registered( p_kitpkg ) = abap_false.
@@ -3537,7 +3549,7 @@ CLASS lcl_kit IMPLEMENTATION.
     PERFORM repo_changes IN PROGRAM (lv_pool) USING p_kitpkg lv_empty lv_empty
                                               CHANGING lv_count lv_i18n lv_error.
     IF lv_error IS NOT INITIAL.
-      r = |ERROR: { lv_error }|.
+      r = fail( |ERROR: { lv_error }| ).
     ELSEIF lv_count > 0.
       r = |{ lv_count } object(s) differ from GitHub|.
     ENDIF.
@@ -3577,9 +3589,12 @@ CLASS lcl_kit IMPLEMENTATION.
                     |kit's repository| ).
       RETURN.
     ENDIF.
+    CLEAR mv_failed.
     DATA(lv_package) = kit_package_state( ).
+    DATA(lv_package_failed) = mv_failed.
+    CLEAR mv_failed.
     CHECK lv_package IS NOT INITIAL.
-    IF lv_package CP 'ERROR:*'.
+    IF lv_package_failed = abap_true.
       add( i_prio = 3 i_kind = c_install i_category = 'KIT_UPDATE' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
            i_warn = abap_true i_info = |Tools of the kit ({ kit_url( ) }): { lv_package }| ).
       RETURN.
@@ -3625,12 +3640,12 @@ CLASS lcl_kit IMPLEMENTATION.
         EXCEPTIONS
           OTHERS                 = 1 ).
       IF sy-subrc <> 0.
-        r = |ERROR: package { p_kitpkg } not created: { last_message( ) }|.
+        r = fail( |ERROR: package { p_kitpkg } not created: { last_message( ) }| ).
         RETURN.
       ENDIF.
       lo_package->save( EXPORTING i_suppress_dialog = abap_true EXCEPTIONS OTHERS = 1 ).
       IF sy-subrc <> 0.
-        r = |ERROR: package { p_kitpkg } not saved: { last_message( ) }|.
+        r = fail( |ERROR: package { p_kitpkg } not saved: { last_message( ) }| ).
         RETURN.
       ENDIF.
       lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 0 ).
@@ -3639,7 +3654,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |{ r }ERROR: { mv_pool_error }|.
+      r = fail( |{ r }ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     DATA(lv_error) = ``.
@@ -3648,7 +3663,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF repo_registered( p_kitpkg ) = abap_false.
       PERFORM repo_register IN PROGRAM (lv_pool) USING p_kitpkg lv_url lv_empty lv_empty CHANGING lv_error.
       IF lv_error IS NOT INITIAL.
-        r = |{ r }ERROR: not registered: { lv_error }|.
+        r = fail( |{ r }ERROR: not registered: { lv_error }| ).
         RETURN.
       ENDIF.
       r = |{ r }registered / |.
@@ -3659,7 +3674,7 @@ CLASS lcl_kit IMPLEMENTATION.
     PERFORM repo_pull IN PROGRAM (lv_pool) USING p_kitpkg lv_trkorr lv_empty lv_empty
                                            CHANGING lt_messages lv_status lv_error.
     IF lv_error IS NOT INITIAL.
-      r = |{ r }ERROR: pull: { lv_error }|.
+      r = fail( |{ r }ERROR: pull: { lv_error }| ).
       RETURN.
     ENDIF.
     DATA(lv_errors) = 0.
@@ -3668,7 +3683,7 @@ CLASS lcl_kit IMPLEMENTATION.
       add( i_prio = 3 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
            i_info = lv_message ).
     ENDLOOP.
-    r = COND #( WHEN lv_errors > 0 THEN |{ r }ERROR: pulled with { lv_errors } error(s), see PULL_LOG|
+    r = COND #( WHEN lv_errors > 0 THEN fail( |{ r }ERROR: pulled with { lv_errors } error(s), see PULL_LOG| )
                 ELSE |{ r }pulled| ).
   ENDMETHOD.
 
@@ -3770,7 +3785,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " read again right before the deletion: a user may have come since the detection
     DATA(lt_users) = aik_users( ).
     IF lt_users IS NOT INITIAL.
-      r = |ERROR: { c_aik_package } is used by { concat_lines_of( table = lt_users sep = `, ` ) } - nothing deleted|.
+      r = fail( |ERROR: { c_aik_package } is used by { concat_lines_of( table = lt_users sep = `, ` ) } - nothing deleted| ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -3779,14 +3794,14 @@ CLASS lcl_kit IMPLEMENTATION.
       RETURN.
     ENDIF.
     r = purge_repo( i_name = lv_name i_test = abap_false ).
-    IF r CS 'ERROR' OR ( package_exists( c_aik_package ) = abap_true
+    IF mv_failed = abap_true OR ( package_exists( c_aik_package ) = abap_true
                          AND release_content( c_aik_package ) IS NOT INITIAL ).
       RETURN.    " objects left: the next round goes on
     ENDIF.
     IF package_exists( c_aik_package ) = abap_true.
       r = |{ r } / { delete_packages( i_name = lv_name i_test = abap_false ) }|.
     ENDIF.
-    IF r NS 'ERROR' AND repo_registered( c_aik_package ) = abap_true.
+    IF mv_failed = abap_false AND repo_registered( c_aik_package ) = abap_true.
       r = |{ r } / { unregister_repo( i_name = lv_name i_test = abap_false ) }|.
     ENDIF.
   ENDMETHOD.
@@ -3801,7 +3816,7 @@ CLASS lcl_kit IMPLEMENTATION.
         CALL FUNCTION 'LIST_FREE_MEMORY'.
         r = `Gateway cache cleared (/IWFND/R_MED_CACHE_CLEANUP)`.
       CATCH cx_root INTO DATA(lx_gw).
-        r = |ERROR gateway cache: { exception_text( lx_gw ) }|.
+        r = fail( |ERROR gateway cache: { exception_text( lx_gw ) }| ).
     ENDTRY.
     DATA(lv_apps) = 0.
     LOOP AT content( )-apps INTO DATA(ls_app) WHERE bsp IS NOT INITIAL.
@@ -3813,7 +3828,7 @@ CLASS lcl_kit IMPLEMENTATION.
           CALL FUNCTION 'LIST_FREE_MEMORY'.
           lv_apps += 1.
         CATCH cx_root INTO DATA(lx_idx).
-          r = |{ r } / ERROR app index { lv_bsp }: { exception_text( lx_idx ) }|.
+          r = fail( |{ r } / ERROR app index { lv_bsp }: { exception_text( lx_idx ) }| ).
       ENDTRY.
       CLEAR lv_bsp_exists.
     ENDLOOP.
@@ -4352,7 +4367,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lt_expected) = expected_packages( ).
     READ TABLE lt_expected INTO DATA(ls_exp) WITH KEY devclass = lv_pack.
     IF sy-subrc <> 0.
-      r = `ERROR: not part of the standard structure`.
+      r = fail( `ERROR: not part of the standard structure` ).
       RETURN.
     ENDIF.
     IF package_exists( lv_pack ) = abap_true.
@@ -4367,7 +4382,7 @@ CLASS lcl_kit IMPLEMENTATION.
         RETURN.
       ENDIF.
       lv_prefix = |{ create_package( i_name = CONV #( ls_exp-parentcl ) i_test = abap_false ) } / |.
-      IF lv_prefix CS 'ERROR'.
+      IF mv_failed = abap_true.
         r = lv_prefix.
         RETURN.
       ENDIF.
@@ -4420,7 +4435,7 @@ CLASS lcl_kit IMPLEMENTATION.
       EXCEPTIONS
         OTHERS                 = 1 ).
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-      r = |{ lv_prefix }ERROR create: { last_message( ) }|.
+      r = fail( |{ lv_prefix }ERROR create: { last_message( ) }| ).
       RETURN.
     ENDIF.
     " the factory takes the language version of the parent (a Standard ABAP package below an
@@ -4430,7 +4445,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                                i_data_sign    = VALUE scompksign( packkind = abap_true )
                                     EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0.
-      r = |{ lv_prefix }ERROR language version: { last_message( ) }|.
+      r = fail( |{ lv_prefix }ERROR language version: { last_message( ) }| ).
       lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
       RETURN.
     ENDIF.
@@ -4438,7 +4453,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                  i_suppress_dialog   = abap_true
                       EXCEPTIONS OTHERS              = 1 ).
     IF sy-subrc <> 0.
-      r = |{ lv_prefix }ERROR save: { last_message( ) }|.
+      r = fail( |{ lv_prefix }ERROR save: { last_message( ) }| ).
       lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
       RETURN.
     ENDIF.
@@ -4457,7 +4472,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_pack) = CONV devclass( i_name ).
     IF package_exists( i_parent ) = abap_false.
       r = COND #( WHEN i_test = abap_true THEN |Move below { i_parent } (created before in the same run, PKG_MISSING)|
-                  ELSE |ERROR: parent { i_parent } does not exist| ).
+                  ELSE fail( |ERROR: parent { i_parent } does not exist| ) ).
       RETURN.
     ENDIF.
     target_attributes( EXPORTING i_devclass = lv_pack i_like = i_parent
@@ -4479,7 +4494,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                         EXCEPTIONS OTHERS         = 1 ).
     ENDIF.
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-      r = |ERROR load: { last_message( ) }|.
+      r = fail( |ERROR load: { last_message( ) }| ).
       RETURN.
     ENDIF.
     " an earlier round of this run may still hold the lock ("already locked"): go on, the attribute
@@ -4505,11 +4520,11 @@ CLASS lcl_kit IMPLEMENTATION.
                                                     korrflag  = xsdbool( lv_root_korr = abap_true AND ls_now-korrflag IS INITIAL ) )
       EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR { lv_lock_error }attributes: { last_message( ) }|.
+      r = fail( |ERROR { lv_lock_error }attributes: { last_message( ) }| ).
     ELSE.
       lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
                         EXCEPTIONS OTHERS              = 1 ).
-      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+      r = COND #( WHEN sy-subrc <> 0 THEN fail( |ERROR save: { last_message( ) }| )
                   ELSE |Moved below { i_parent } (component { ls_attr-dlvunit }), recorded in | &&
                        |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
     ENDIF.
@@ -4539,13 +4554,13 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_pack) = CONV devclass( i_name ).
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     git_credentials( IMPORTING e_user = DATA(lv_user) e_token = DATA(lv_token) ).
     PERFORM repo_package_parent IN PROGRAM (lv_pool) USING i_repo lv_pack lv_user lv_token CHANGING lv_parent.
     IF lv_parent IS INITIAL OR package_exists( lv_parent ) = abap_false.
-      r = |ERROR: parent of { lv_pack } not found in the repository folders ('{ lv_parent }')|.
+      r = fail( |ERROR: parent of { lv_pack } not found in the repository folders ('{ lv_parent }')| ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -4581,7 +4596,7 @@ CLASS lcl_kit IMPLEMENTATION.
                                         IMPORTING  e_package      = lo_package
                                         EXCEPTIONS OTHERS         = 1 ).
       IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-        r = |ERROR create: { lv_create_error }|.
+        r = fail( |ERROR create: { lv_create_error }| ).
         RETURN.
       ENDIF.
       lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
@@ -4591,14 +4606,14 @@ CLASS lcl_kit IMPLEMENTATION.
                    i_data_sign    = VALUE scompksign( korrflag = abap_true dlvunit = abap_true packkind = abap_true )
         EXCEPTIONS OTHERS         = 1 ).
       IF sy-subrc <> 0.
-        r = |ERROR create: { lv_create_error } / buffer: { last_message( ) }|.
+        r = fail( |ERROR create: { lv_create_error } / buffer: { last_message( ) }| ).
         lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
         RETURN.
       ENDIF.
     ENDIF.
     lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
                       EXCEPTIONS OTHERS              = 1 ).
-    r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+    r = COND #( WHEN sy-subrc <> 0 THEN fail( |ERROR save: { last_message( ) }| )
                 ELSE |Created below { lv_parent } with change recording (component { ls_attr-dlvunit }), | &&
                      |recorded in { p_trkorr } - the next pull fills it| ).
     lo_package->set_changeable( EXPORTING i_changeable = abap_false EXCEPTIONS OTHERS = 1 ).
@@ -4683,7 +4698,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lt_texts) = repo_texts( ).
     READ TABLE lt_texts INTO DATA(ls_text) WITH TABLE KEY devclass = lv_pack.
     IF sy-subrc <> 0.
-      r = `ERROR: no short text in package.devc.xml of the repository`.
+      r = fail( `ERROR: no short text in package.devc.xml of the repository` ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -4696,13 +4711,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                       IMPORTING  e_package      = lo_package
                                       EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-      r = |ERROR load: { last_message( ) }|.
+      r = fail( |ERROR load: { last_message( ) }| ).
       RETURN.
     ENDIF.
     lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
                                 EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR lock: { last_message( ) }|.
+      r = fail( |ERROR lock: { last_message( ) }| ).
       RETURN.
     ENDIF.
     lo_package->set_all_attributes( EXPORTING  i_package_data = VALUE scompkdtln( devclass = lv_pack
@@ -4710,11 +4725,11 @@ CLASS lcl_kit IMPLEMENTATION.
                                                i_data_sign    = VALUE scompksign( ctext = abap_true )
                                     EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR short text: { last_message( ) }|.
+      r = fail( |ERROR short text: { last_message( ) }| ).
     ELSE.
       lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
                         EXCEPTIONS OTHERS              = 1 ).
-      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+      r = COND #( WHEN sy-subrc <> 0 THEN fail( |ERROR save: { last_message( ) }| )
                   ELSE |Package API: short text '{ ls_text-ctext }', recorded in | &&
                        |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
     ENDIF.
@@ -4740,13 +4755,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                       IMPORTING  e_package      = lo_package
                                       EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-      r = |ERROR load: { last_message( ) }|.
+      r = fail( |ERROR load: { last_message( ) }| ).
       RETURN.
     ENDIF.
     lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
                                 EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR lock: { last_message( ) }|.
+      r = fail( |ERROR lock: { last_message( ) }| ).
       RETURN.
     ENDIF.
     lo_package->set_all_attributes( EXPORTING  i_package_data = VALUE scompkdtln( devclass = lv_pack
@@ -4754,11 +4769,11 @@ CLASS lcl_kit IMPLEMENTATION.
                                                i_data_sign    = VALUE scompksign( packkind = abap_true )
                                     EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR language version: { last_message( ) }|.
+      r = fail( |ERROR language version: { last_message( ) }| ).
     ELSE.
       lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
                         EXCEPTIONS OTHERS              = 1 ).
-      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+      r = COND #( WHEN sy-subrc <> 0 THEN fail( |ERROR save: { last_message( ) }| )
                   ELSE |Package API: language version { lv_text }, recorded in | &&
                        |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
     ENDIF.
@@ -4777,13 +4792,13 @@ CLASS lcl_kit IMPLEMENTATION.
                                       IMPORTING  e_package      = lo_package
                                       EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0 OR lo_package IS NOT BOUND.
-      r = |ERROR load: { last_message( ) }|.
+      r = fail( |ERROR load: { last_message( ) }| ).
       RETURN.
     ENDIF.
     lo_package->set_changeable( EXPORTING  i_changeable = abap_true i_suppress_dialog = abap_true
                                 EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR lock: { last_message( ) }|.
+      r = fail( |ERROR lock: { last_message( ) }| ).
       RETURN.
     ENDIF.
     DATA(lv_root_korr) = tree_recording( ).
@@ -4797,11 +4812,11 @@ CLASS lcl_kit IMPLEMENTATION.
     lo_package->set_all_attributes( EXPORTING  i_package_data = ls_data i_data_sign = ls_sign
                                     EXCEPTIONS OTHERS         = 1 ).
     IF sy-subrc <> 0.
-      r = |ERROR attributes: { last_message( ) }|.
+      r = fail( |ERROR attributes: { last_message( ) }| ).
     ELSE.
       lo_package->save( EXPORTING  i_transport_request = p_trkorr i_suppress_dialog = abap_true
                         EXCEPTIONS OTHERS              = 1 ).
-      r = COND #( WHEN sy-subrc <> 0 THEN |ERROR save: { last_message( ) }|
+      r = COND #( WHEN sy-subrc <> 0 THEN fail( |ERROR save: { last_message( ) }| )
                   ELSE |Package API: attributes set, recorded in | &&
                        |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| ).
     ENDIF.
@@ -4923,7 +4938,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF sy-subrc = 0.
       r = |{ COND string( WHEN i_test = abap_true THEN `Possible:` ELSE `Moved:` ) } { i_target }|.
     ELSE.
-      r = |ERROR: { last_message( ) }|.
+      r = fail( |ERROR: { last_message( ) }| ).
     ENDIF.
   ENDMETHOD.
 
@@ -4997,7 +5012,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ASSIGN mt_issues[ lines( mt_issues ) ] TO FIELD-SYMBOL(<ls_unit>).
       <ls_unit>-result = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
                                  ELSE |ERROR: { concat_lines_of( table = lo_listener->mt_texts sep = ` / ` ) }| ).
-      <ls_unit>-status = c_open.
+      <ls_unit>-status = c_failed.
     ENDIF.
   ENDMETHOD.
 
@@ -5078,7 +5093,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF lv_error IS NOT INITIAL.
       ASSIGN mt_issues[ lines( mt_issues ) ] TO FIELD-SYMBOL(<ls_atc>).
       <ls_atc>-result = |ERROR: { lv_error }|.
-      <ls_atc>-status = c_open.
+      <ls_atc>-status = c_failed.
     ENDIF.
   ENDMETHOD.
 
@@ -5329,8 +5344,6 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     SORT lt_repos.
-    " the result names only the number: a repository name may contain "error" (error-center), and a
-    " result with ERROR (any case) counts as failed
     IF i_test = abap_true.
       r = |Create or adapt class { c_git_exit } in $TMP: through destination { lv_dest } for { lines( lt_repos ) } private repositor(y/ies)|.
       RETURN.
@@ -5358,7 +5371,7 @@ CLASS lcl_kit IMPLEMENTATION.
                     iv_version = 'X'.
       CATCH cx_root INTO DATA(lx_error).
         ROLLBACK WORK.
-        r = |ERROR: { c_git_exit } not created: { lx_error->get_text( ) }|.
+        r = fail( |ERROR: { c_git_exit } not created: { lx_error->get_text( ) }| ).
         RETURN.
     ENDTRY.
     COMMIT WORK.
@@ -5378,7 +5391,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     SELECT COUNT(*) FROM dwinactiv WHERE obj_name LIKE 'ZCL_ABAPGIT_USER_EXIT%'.
     IF sy-dbcnt > 0.
-      r = |ERROR: { c_git_exit } created but still inactive - activate it in SE24|.
+      r = fail( |ERROR: { c_git_exit } created but still inactive - activate it in SE24| ).
       RETURN.
     ENDIF.
     " this session keeps the class version it loaded before (e.g. while reading the descriptor):
@@ -6056,7 +6069,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lt_catalog) = repo_catalog( ).
     READ TABLE lt_catalog INTO DATA(ls_repo) WITH KEY package = CONV devclass( i_name ).
     IF sy-subrc <> 0.
-      r = `ERROR: not in the repository catalog`.
+      r = fail( `ERROR: not in the repository catalog` ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -6065,14 +6078,14 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     git_credentials( IMPORTING e_user = DATA(lv_user) e_token = DATA(lv_token) ).
     DATA(lv_error) = ``.
     PERFORM repo_register IN PROGRAM (lv_pool) USING ls_repo-package ls_repo-url lv_user lv_token
                                                CHANGING lv_error.
-    r = COND #( WHEN lv_error IS INITIAL THEN `Registered in abapGit` ELSE |ERROR: { lv_error }| ).
+    r = COND #( WHEN lv_error IS INITIAL THEN `Registered in abapGit` ELSE fail( |ERROR: { lv_error }| ) ).
   ENDMETHOD.
 
 
@@ -6083,7 +6096,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lt_catalog) = repo_catalog( ).
     READ TABLE lt_catalog INTO DATA(ls_repo) WITH KEY package = CONV devclass( i_name ).
     IF sy-subrc <> 0.
-      r = `ERROR: not in the repository catalog`.
+      r = fail( `ERROR: not in the repository catalog` ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -6093,7 +6106,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     git_credentials( IMPORTING e_user = DATA(lv_user) e_token = DATA(lv_token) ).
@@ -6163,9 +6176,9 @@ CLASS lcl_kit IMPLEMENTATION.
            i_info = |Package { ls_rec-package } records no changes: { ls_rec-count } object(s) not imported - | &&
                     |the kit sets the recording (PKG_RECORD) and pulls again| ).
     ENDLOOP.
-    r = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
+    r = COND #( WHEN lv_error IS NOT INITIAL THEN fail( |ERROR: { lv_error }| )
                 WHEN lv_status = 'E' AND lv_errors > 0
-                                             THEN |ERROR: pulled with errors ({ lv_errors } error(s), see PULL_LOG)|
+                                             THEN fail( |ERROR: pulled with errors ({ lv_errors } error(s), see PULL_LOG)| )
                 WHEN lv_status = 'E'         THEN |Pulled (only known harmless translation messages)|
                 ELSE |Pulled (status { lv_status }, { lines( lt_messages ) } warning(s), see PULL_LOG)| ).
   ENDMETHOD.
@@ -6182,7 +6195,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     DATA(lv_error)   = ``.
@@ -6190,7 +6203,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_apply)   = xsdbool( i_test = abap_false ).
     PERFORM repo_exclude IN PROGRAM (lv_pool) USING lv_package lt_release lv_apply
                                               CHANGING lt_missing lv_error.
-    r = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
+    r = COND #( WHEN lv_error IS NOT INITIAL THEN fail( |ERROR: { lv_error }| )
                 WHEN i_test = abap_true      THEN |Exclude { concat_lines_of( table = lt_missing sep = `, ` ) }|
                 ELSE |Excluded { concat_lines_of( table = lt_missing sep = `, ` ) }| ).
   ENDMETHOD.
@@ -6203,7 +6216,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA lt_missing TYPE string_table.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     git_credentials( IMPORTING e_user = DATA(lv_user) e_token = DATA(lv_token) ).
@@ -6213,7 +6226,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_error)   = ``.
     PERFORM repo_exclude_remote IN PROGRAM (lv_pool) USING lv_package lv_user lv_token lv_release lv_apply
                                                     CHANGING lt_missing lv_error.
-    r = COND #( WHEN lv_error IS NOT INITIAL THEN |ERROR: { lv_error }|
+    r = COND #( WHEN lv_error IS NOT INITIAL THEN fail( |ERROR: { lv_error }| )
                 WHEN lt_missing IS INITIAL   THEN `Nothing to exclude (remote)`
                 ELSE |Excluded before the first pull: { concat_lines_of( table = lt_missing sep = `, ` ) }| ).
   ENDMETHOD.
@@ -6249,7 +6262,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     DATA(lv_pool) = git_pool( ).
     IF lv_pool IS INITIAL.
-      r = |ERROR: { mv_pool_error }|.
+      r = fail( |ERROR: { mv_pool_error }| ).
       RETURN.
     ENDIF.
     DATA(lv_error) = ``.
@@ -6295,7 +6308,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
     " decisive is what is left, not abapGit's message about an object that is gone anyway
-    r = COND #( WHEN lv_left > 0 THEN |ERROR: { lv_left } object(s) left, { lv_error } (see PULL_LOG)|
+    r = COND #( WHEN lv_left > 0 THEN fail( |ERROR: { lv_left } object(s) left, { lv_error } (see PULL_LOG)| )
                 ELSE |All objects deleted in { lv_pass } pass(es), deletion recorded in | &&
                      |{ COND string( WHEN p_trkorr IS INITIAL THEN `-` ELSE CONV string( p_trkorr ) ) }| &&
                      COND string( WHEN lv_ghosts > 0 THEN |, { lv_ghosts } left-over directory entr(y/ies) removed| ) ).
@@ -6494,7 +6507,7 @@ CLASS lcl_kit IMPLEMENTATION.
       lv_count = lines( lt_objects ).
     ENDWHILE.
     r = |{ lv_recorded }{ lv_before } -> { lv_count } inactive after { lv_pass } pass(es)|
-     && COND string( WHEN lv_count > 0 THEN ` - ERROR: still inactive, see ADT Activate Inactive Objects` ).
+     && COND string( WHEN lv_count > 0 THEN fail( ` - ERROR: still inactive, see ADT Activate Inactive Objects` ) ).
   ENDMETHOD.
 
 
@@ -6514,6 +6527,7 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
 
     DATA(lv_result) = ``.
+    CLEAR mv_failed.
     mv_critical = xsdbool( i_test = abap_false AND is_critical( cs_issue-category ) = abap_true ).
     CASE cs_issue-category.
       WHEN 'PKG_MISSING'.
@@ -6539,21 +6553,21 @@ CLASS lcl_kit IMPLEMENTATION.
                                    i_target = lv_fac
                                    i_test   = i_test ).
         ENDIF.
-        IF i_test = abap_false AND lv_result NS 'ERROR'.
+        IF i_test = abap_false AND mv_failed = abap_false.
           lv_result = |{ lv_result } / { record_object( i_object = cs_issue-object i_name = cs_issue-obj_name ) }|.
         ENDIF.
       WHEN 'REPO_MISSING'.
         " the kit creates the repository package first (PKG_MISSING): if that failed, abapGit would
         " create it itself - without parent, in component HOME, with the language version of the files
         IF i_test = abap_false AND package_exists( CONV #( cs_issue-obj_name ) ) = abap_false.
-          lv_result = |ERROR: package { cs_issue-obj_name } missing - see PKG_MISSING; not registered, otherwise | &&
-                      |abapGit would create it without parent|.
+          lv_result = fail( |ERROR: package { cs_issue-obj_name } missing - see PKG_MISSING; not registered, otherwise | &&
+                      |abapGit would create it without parent| ).
         ELSE.
           lv_result = register_repo( i_name = cs_issue-obj_name i_test = i_test ).
         ENDIF.
         " folders for a newer release: excluded right away from the remote file list, before the
         " first pull (the local packages do not exist yet)
-        IF lv_result NS 'ERROR' AND i_test = abap_false.
+        IF mv_failed = abap_false AND i_test = abap_false.
           lv_result = |{ lv_result } / { exclude_release_remote( i_name = cs_issue-obj_name i_test = i_test ) }|.
         ENDIF.
       WHEN 'TADIR_DELFLAG'.
@@ -6609,13 +6623,13 @@ CLASS lcl_kit IMPLEMENTATION.
         lv_result = insert_worklist( i_object = cs_issue-object i_name = cs_issue-obj_name i_test = i_test ).
       WHEN OTHERS.
         " never report "done" for a category without a repair (e.g. a name longer than the field)
-        lv_result = |ERROR: no repair implemented for category { cs_issue-category }|.
+        lv_result = fail( |ERROR: no repair implemented for category { cs_issue-category }| ).
     ENDCASE.
 
     CLEAR mv_critical.
     cs_issue-result = lv_result.
-    IF lv_result CS 'ERROR'.
-      cs_issue-status = c_open.
+    IF mv_failed = abap_true.
+      cs_issue-status = c_failed.
     ELSEIF i_test = abap_false.
       cs_issue-status = c_done.
     ELSE.
@@ -6886,7 +6900,7 @@ CLASS lcl_kit IMPLEMENTATION.
     " fewer objects left = progress: the next round goes on (an object may only go once another
     " one is gone, e.g. an authorization field after its authorization object); none = error
     r = COND #( WHEN lv_left >= lv_before AND lv_left > 0
-                THEN |ERROR: { lv_left } of { lv_before } object(s) left| &&
+                THEN fail( |ERROR: { lv_left } of { lv_before } object(s) left| ) &&
                      COND string( WHEN lv_error IS NOT INITIAL THEN |, { lv_error }| ) &&
                      COND string( WHEN lv_rest IS NOT INITIAL THEN |; { lv_rest }| )
                 WHEN lv_left > 0
@@ -6940,7 +6954,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     r = COND #( WHEN lv_left > 0
-                THEN |ERROR: { lv_left } of { lines( lt_tree ) } package(s) left| &&
+                THEN fail( |ERROR: { lv_left } of { lines( lt_tree ) } package(s) left| ) &&
                      COND string( WHEN lv_error IS NOT INITIAL THEN |, { lv_error }| )
                 ELSE |{ lines( lt_tree ) } package(s) deleted| ).
   ENDMETHOD.
@@ -6955,8 +6969,8 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_package) = CONV devclass( i_name ).
     DATA(lv_error)   = ``.
     PERFORM repo_delete IN PROGRAM (lv_pool) USING lv_package CHANGING lv_error.
-    r = COND #( WHEN lv_error IS NOT INITIAL                THEN |ERROR: { lv_error }|
-                WHEN repo_registered( lv_package ) = abap_true THEN `ERROR: still registered in abapGit`
+    r = COND #( WHEN lv_error IS NOT INITIAL                THEN fail( |ERROR: { lv_error }| )
+                WHEN repo_registered( lv_package ) = abap_true THEN fail( `ERROR: still registered in abapGit` )
                 ELSE `Unregistered in abapGit` ).
   ENDMETHOD.
 
@@ -7104,7 +7118,7 @@ CLASS lcl_kit IMPLEMENTATION.
       UPDATE tadir SET delflag = @space
         WHERE pgmid = 'R3TR' AND object = @i_object AND obj_name = @i_name AND delflag = 'X'.
       IF sy-subrc <> 0.
-        r = `ERROR: TADIR entry not changed`.
+        r = fail( `ERROR: TADIR entry not changed` ).
         RETURN.
       ENDIF.
     ENDIF.
@@ -7138,7 +7152,7 @@ CLASS lcl_kit IMPLEMENTATION.
         suppress_dialog          = abap_true
       EXCEPTIONS
         OTHERS                   = 1.
-    r = COND #( WHEN sy-subrc = 0 THEN |recorded in { p_trkorr }| ELSE |ERROR record: { last_message( ) }| ).
+    r = COND #( WHEN sy-subrc = 0 THEN |recorded in { p_trkorr }| ELSE fail( |ERROR record: { last_message( ) }| ) ).
   ENDMETHOD.
 
 
@@ -7159,7 +7173,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF sy-subrc = 0.
       r = COND #( WHEN i_test = abap_true THEN `TADIR: can be deleted` ELSE `TADIR deleted` ).
     ELSE.
-      r = |ERROR TADIR: { last_message( ) }|.
+      r = fail( |ERROR TADIR: { last_message( ) }| ).
     ENDIF.
   ENDMETHOD.
 
@@ -7223,7 +7237,7 @@ CLASS lcl_kit IMPLEMENTATION.
         actualize_working_area = abap_true
       EXCEPTIONS
         OTHERS                 = 1.
-    r = COND #( WHEN sy-subrc = 0 THEN `Worklist cleaned up` ELSE |ERROR worklist: { sy-subrc }| ).
+    r = COND #( WHEN sy-subrc = 0 THEN `Worklist cleaned up` ELSE fail( |ERROR worklist: { sy-subrc }| ) ).
   ENDMETHOD.
 
 
@@ -7239,13 +7253,13 @@ CLASS lcl_kit IMPLEMENTATION.
       EXCEPTIONS
         wrong_object_name = 1
         OTHERS            = 2.
-    r = COND #( WHEN sy-subrc = 0 THEN `Added to the worklist - activate now` ELSE |ERROR: { last_message( ) }| ).
+    r = COND #( WHEN sy-subrc = 0 THEN `Added to the worklist - activate now` ELSE fail( |ERROR: { last_message( ) }| ) ).
   ENDMETHOD.
 
 
   METHOD move_package.
     IF p_target IS INITIAL.
-      r = `ERROR: target package P_TARGET missing`.
+      r = fail( `ERROR: target package P_TARGET missing` ).
       RETURN.
     ENDIF.
     CALL FUNCTION 'TR_TADIR_INTERFACE'
@@ -7260,7 +7274,7 @@ CLASS lcl_kit IMPLEMENTATION.
     IF sy-subrc = 0.
       r = |{ COND string( WHEN i_test = abap_true THEN `Possible:` ELSE `Moved:` ) } { p_target }|.
     ELSE.
-      r = |ERROR: { last_message( ) }|.
+      r = fail( |ERROR: { last_message( ) }| ).
     ENDIF.
   ENDMETHOD.
 
@@ -7280,7 +7294,7 @@ CLASS lcl_kit IMPLEMENTATION.
           r = |{ sy-dbcnt } row(s) in { lv_table } changed - activate or delete the object now|.
         ENDIF.
       CATCH cx_sy_dynamic_osql_error INTO DATA(lx).
-        r = |ERROR: { lx->get_text( ) }|.
+        r = fail( |ERROR: { lx->get_text( ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -7289,16 +7303,26 @@ CLASS lcl_kit IMPLEMENTATION.
     r = SWITCH #( is_issue-status
                   WHEN c_done   THEN `DONE`
                   WHEN c_tested THEN `TESTED`
+                  WHEN c_failed THEN `ERROR`
                   WHEN c_hint   THEN `HINT`
                   WHEN c_ok     THEN `OK`
                   WHEN c_warn   THEN `WARNING`
                   WHEN c_green OR c_yellow OR c_red THEN `SUMMARY`
-                  ELSE COND #( WHEN is_error( is_issue ) = abap_true THEN `ERROR` ELSE `OPEN` ) ).
+                  ELSE `OPEN` ).
   ENDMETHOD.
 
 
   METHOD is_error.
-    r = xsdbool( is_issue-result CS 'ERROR' AND find( val = is_issue-result sub = c_resolved ) <> 0 ).
+    " explicit: the status a failed repair got (FAIL( ), unit tests, ATC); never read from the text
+    r = xsdbool( is_issue-status = c_failed ).
+  ENDMETHOD.
+
+
+  METHOD fail.
+    " a repair failed: FIX( ) reads MV_FAILED, never the result text (a repository or object name
+    " may contain "error", e.g. error-center); the text keeps its ERROR prefix for the reader
+    mv_failed = abap_true.
+    r = i_text.
   ENDMETHOD.
 
 

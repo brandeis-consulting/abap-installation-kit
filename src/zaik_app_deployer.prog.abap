@@ -40,7 +40,8 @@ REPORT zaik_app_deployer.
 *& step the authorizations that SAP's APIs check (read from their
 *& source). A step without them stays visible, but its check box and
 *& fields are locked and a line in its block names what is missing. The
-*& APIs check again at run time: their errors are ERROR results.
+*& APIs check again at run time: their errors are ERROR results (row
+*& field FAILED, set explicitly - callers never read the text).
 *&  Developer  S_DEVELOP object type UIAC and UIAD in package P_FACNAC,
 *&             activity 01 (uninstall: 06) - CL_SUI_TM_CAT_WRITER,
 *&             CL_SUI_TM_APP_WRITER / _MODIFIER via
@@ -308,6 +309,7 @@ CLASS lcl_deployer DEFINITION FINAL.
              action   TYPE string,      " empty = hint only
              follow   TYPE abap_bool,   " follow-up (not part of the content itself)
              result   TYPE string,
+             failed   TYPE abap_bool,   " the action failed (explicit, not read from RESULT)
            END OF ty_row,
            tt_row TYPE STANDARD TABLE OF ty_row WITH EMPTY KEY.
 
@@ -327,6 +329,7 @@ CLASS lcl_deployer DEFINITION FINAL.
     DATA ms_content TYPE ty_content.
     DATA mt_rows    TYPE tt_row.
     DATA mv_error   TYPE string.
+    DATA mv_failed  TYPE abap_bool.   " an action of the running EXECUTE( ) failed (set by FAIL( ))
 
     METHODS read_input.
     METHODS step IMPORTING i_step TYPE string i_selected TYPE abap_bool.
@@ -378,6 +381,7 @@ CLASS lcl_deployer DEFINITION FINAL.
     METHODS app_index IMPORTING i_bsp TYPE csequence RETURNING VALUE(r) TYPE string.
     METHODS stable_id IMPORTING i_key TYPE string RETURNING VALUE(r) TYPE string.
     METHODS exception_text IMPORTING ix TYPE REF TO cx_root RETURNING VALUE(r) TYPE string.
+    METHODS fail IMPORTING i_text TYPE csequence RETURNING VALUE(r) TYPE string.
     METHODS rec IMPORTING i_object TYPE trobjtype i_name TYPE csequence i_default TYPE csequence OPTIONAL
                           i_test TYPE abap_bool DEFAULT abap_false RETURNING VALUE(r) TYPE string.
     METHODS tadir_exists IMPORTING i_object TYPE trobjtype i_name TYPE csequence RETURNING VALUE(r) TYPE abap_bool.
@@ -844,8 +848,11 @@ CLASS lcl_deployer IMPLEMENTATION.
            i_info = |Business catalog { p_bcat } missing - not created (option "create if missing" is off)| ).
       RETURN.
     ENDIF.
+    CLEAR mv_failed.
     DATA(lv_todo) = fill_bcat( abap_true ).
-    IF lv_todo CS 'ERROR'.
+    DATA(lv_todo_failed) = mv_failed.
+    CLEAR mv_failed.
+    IF lv_todo_failed = abap_true.
       add( i_category = 'CONTENT_ERROR' i_object = 'UIAC' i_name = p_bcat i_info = lv_todo ).
     ELSEIF lv_todo IS NOT INITIAL.
       add( i_category = 'BCAT_UPDATE' i_object = 'UIAC' i_name = p_bcat i_follow = abap_true
@@ -947,6 +954,7 @@ CLASS lcl_deployer IMPLEMENTATION.
 
 
   METHOD execute.
+    CLEAR mv_failed.
     cs_row-result = SWITCH #( cs_row-category
                       WHEN 'LP_CATALOG'   THEN create_catalog( i_name = cs_row-obj_name i_test = i_test )
                       WHEN 'LP_APP'       THEN create_lp_app( i_name = cs_row-obj_name i_test = i_test )
@@ -962,7 +970,8 @@ CLASS lcl_deployer IMPLEMENTATION.
                       WHEN 'UNINST_APP'   THEN delete_app( i_name = cs_row-obj_name i_test = i_test )
                       WHEN 'UNINST_SU24'  THEN delete_su24( i_object = cs_row-object i_name = cs_row-obj_name i_test = i_test )
                       WHEN 'UNINST_CAT'   THEN delete_catalog( i_name = cs_row-obj_name i_test = i_test )
-                      ELSE |ERROR: no action for category { cs_row-category }| ).
+                      ELSE fail( |ERROR: no action for category { cs_row-category }| ) ).
+    cs_row-failed = mv_failed.
   ENDMETHOD.
 
 
@@ -975,11 +984,11 @@ CLASS lcl_deployer IMPLEMENTATION.
   METHOD create_catalog.
     READ TABLE ms_content-catalogs INTO DATA(ls_catalog) WITH KEY id = CONV string( i_name ).
     IF sy-subrc <> 0.
-      r = `ERROR: catalog not in the input`.
+      r = fail( `ERROR: catalog not in the input` ).
       RETURN.
     ENDIF.
     IF p_facnac IS INITIAL.
-      r = `ERROR: P_FACNAC (package for launchpad content, Standard ABAP) is empty`.
+      r = fail( `ERROR: P_FACNAC (package for launchpad content, Standard ABAP) is empty` ).
       RETURN.
     ENDIF.
     IF i_test = abap_true.
@@ -1007,7 +1016,7 @@ CLASS lcl_deployer IMPLEMENTATION.
                                       iv_do_data_base_commit      = abap_true ).
         r = |Created in { p_facnac }, { rec( i_object = 'UIAC' i_name = ls_catalog-id i_default = p_facnac ) }|.
       CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { exception_text( lx_error ) }|.
+        r = fail( |ERROR: { exception_text( lx_error ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1025,22 +1034,22 @@ CLASS lcl_deployer IMPLEMENTATION.
   METHOD create_lp_app.
     DATA(ls_app) = app_of( i_name ).
     IF ls_app IS INITIAL.
-      r = `ERROR: app not in the input`.
+      r = fail( `ERROR: app not in the input` ).
       RETURN.
     ENDIF.
     IF p_facnac IS INITIAL.
-      r = `ERROR: P_FACNAC (package for launchpad content, Standard ABAP) is empty`.
+      r = fail( `ERROR: P_FACNAC (package for launchpad content, Standard ABAP) is empty` ).
       RETURN.
     ENDIF.
     " the catalog first
     SELECT SINGLE id FROM sui_tm_mm_cat WHERE id = @ls_app-catalog INTO @DATA(lv_catalog).
     IF sy-subrc <> 0 AND p_newcat = abap_false.
-      r = |ERROR: catalog { ls_app-catalog } missing (option "create if missing" is off)|.
+      r = fail( |ERROR: catalog { ls_app-catalog } missing (option "create if missing" is off)| ).
       RETURN.
     ELSEIF sy-subrc <> 0 AND i_test = abap_false.
       DATA(lv_catalog_result) = create_catalog( i_name = ls_app-catalog i_test = abap_false ).
-      IF lv_catalog_result CS 'ERROR'.
-        r = |ERROR: catalog { ls_app-catalog }: { lv_catalog_result }|.
+      IF mv_failed = abap_true.
+        r = fail( |ERROR: catalog { ls_app-catalog }: { lv_catalog_result }| ).
         RETURN.
       ENDIF.
     ENDIF.
@@ -1083,13 +1092,13 @@ CLASS lcl_deployer IMPLEMENTATION.
           WHERE cat_id = @ls_app-catalog AND sem_obj = @ls_app-semantic_object AND sem_act = @ls_app-action
           INTO @DATA(lv_app_id).
         IF sy-subrc <> 0.
-          r = `ERROR: written, but not found afterwards`.
+          r = fail( `ERROR: written, but not found afterwards` ).
           RETURN.
         ENDIF.
         r = |Created UIAD { lv_app_id } in { p_facnac }, | &&
             |{ rec( i_object = 'UIAD' i_name = lv_app_id i_default = p_facnac ) }{ app_index( ls_app-bsp ) }|.
       CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { exception_text( lx_error ) }|.
+        r = fail( |ERROR: { exception_text( lx_error ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1098,14 +1107,14 @@ CLASS lcl_deployer IMPLEMENTATION.
     READ TABLE ms_content-su24 INTO DATA(ls_su24)
          WITH KEY object = CONV string( i_object ) name = CONV string( i_name ).
     IF sy-subrc <> 0.
-      r = `ERROR: SU24 values not in the input`.
+      r = fail( `ERROR: SU24 values not in the input` ).
       RETURN.
     ENDIF.
     SELECT SINGLE * FROM usobhash
       WHERE pgmid = 'R3TR' AND object = @i_object AND obj_name = @i_name
       INTO @DATA(ls_hash).
     IF sy-subrc <> 0.
-      r = `ERROR: no USOBHASH entry (activate the service binding first)`.
+      r = fail( `ERROR: no USOBHASH entry (activate the service binding first)` ).
       RETURN.
     ENDIF.
 
@@ -1171,13 +1180,13 @@ CLASS lcl_deployer IMPLEMENTATION.
           INTO @DATA(lv_written).
         DATA(lt_still) = su24_diff( is_su24 = ls_su24 i_name = ls_hash-name i_type = ls_hash-type ).
         r = COND #( WHEN lv_written = abap_true AND lt_still IS NOT INITIAL
-                      THEN |ERROR: SU24 still differs: { concat_lines_of( table = lt_still sep = `, ` ) }:{ lv_messages }|
+                      THEN fail( |ERROR: SU24 still differs: { concat_lines_of( table = lt_still sep = `, ` ) }:{ lv_messages }| )
                     WHEN lv_written = abap_true
                       THEN |Written:{ lines( lr_x->* ) } object(s), { lv_values } value(s), | &&
                            |{ rec( i_object = 'SUSH' i_name = lv_sush ) }|
-                    ELSE |ERROR: SU24 API returned { lv_rc }:{ lv_messages }| ).
+                    ELSE fail( |ERROR: SU24 API returned { lv_rc }:{ lv_messages }| ) ).
       CATCH cx_root INTO DATA(lx_error).
-        r = |ERROR: { lx_error->get_text( ) }|.
+        r = fail( |ERROR: { lx_error->get_text( ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1206,7 +1215,7 @@ CLASS lcl_deployer IMPLEMENTATION.
                                    iv_do_data_base_commit      = abap_true ).
         r = |Deleted UIAD { lv_app_id }, { lv_rec }|.
       CATCH cx_root INTO DATA(lx_app).
-        r = |ERROR: app { lv_app_id }: { exception_text( lx_app ) }|.
+        r = fail( |ERROR: app { lv_app_id }: { exception_text( lx_app ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1233,9 +1242,9 @@ CLASS lcl_deployer IMPLEMENTATION.
           lv_errors = |{ lv_errors } { ls_log-message }|.
         ENDLOOP.
         COMMIT WORK.
-        r = COND #( WHEN lv_errors IS INITIAL THEN |Deleted, { lv_rec }| ELSE |ERROR:{ lv_errors }| ).
+        r = COND #( WHEN lv_errors IS INITIAL THEN |Deleted, { lv_rec }| ELSE fail( |ERROR:{ lv_errors }| ) ).
       CATCH cx_root INTO DATA(lx_su24).
-        r = |ERROR: { exception_text( lx_su24 ) }|.
+        r = fail( |ERROR: { exception_text( lx_su24 ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1261,7 +1270,7 @@ CLASS lcl_deployer IMPLEMENTATION.
                                        iv_do_data_base_commit      = abap_true ).
         r = |Deleted, { lv_rec }|.
       CATCH cx_root INTO DATA(lx_catalog).
-        r = |ERROR: catalog { lv_catalog }: { exception_text( lx_catalog ) }|.
+        r = fail( |ERROR: catalog { lv_catalog }: { exception_text( lx_catalog ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1401,7 +1410,7 @@ CLASS lcl_deployer IMPLEMENTATION.
 
     IF role_exists( ) = abap_false.
       IF p_newrol = abap_false.
-        r = |ERROR: role { p_role } missing (option "create if missing" is off)|.
+        r = fail( |ERROR: role { p_role } missing (option "create if missing" is off)| ).
         RETURN.
       ENDIF.
       DATA(lv_text) = COND string( WHEN p_rolds IS NOT INITIAL THEN condense( p_rolds )
@@ -1419,7 +1428,7 @@ CLASS lcl_deployer IMPLEMENTATION.
         EXCEPTIONS
           OTHERS              = 1.
       IF sy-subrc <> 0.
-        r = |ERROR: role not created ({ sy-subrc }){ return_errors( lt_return ) }|.
+        r = fail( |ERROR: role not created ({ sy-subrc }){ return_errors( lt_return ) }| ).
         RETURN.
       ENDIF.
       COMMIT WORK.
@@ -1447,7 +1456,7 @@ CLASS lcl_deployer IMPLEMENTATION.
                                                 IMPORTING er_role   = DATA(lo_menu)
                                                           et_return = lt_return ).
       IF lo_menu IS NOT BOUND.
-        r = |ERROR: role menu not changeable{ return_errors( lt_return ) }|.
+        r = fail( |ERROR: role menu not changeable{ return_errors( lt_return ) }| ).
         RETURN.
       ENDIF.
       LOOP AT lt_nodes INTO DATA(lv_node).
@@ -1501,9 +1510,9 @@ CLASS lcl_deployer IMPLEMENTATION.
                        COND string( WHEN lt_open IS NOT INITIAL
                                     THEN |; open field(s) { concat_lines_of( table = lt_open sep = `, ` ) } | &&
                                          |- no authorization until maintained in PFCG| )
-                ELSE |ERROR: role { p_role } incomplete (catalogs missing: | &&
+                ELSE fail( |ERROR: role { p_role } incomplete (catalogs missing: | &&
                      |{ concat_lines_of( table = lt_still_missing sep = `, ` ) }; profile: { lv_profile }; | &&
-                     |generation rc { lv_generate_rc }){ return_errors( lt_return ) }| ).
+                     |generation rc { lv_generate_rc }){ return_errors( lt_return ) }| ) ).
   ENDMETHOD.
 
 
@@ -1545,7 +1554,7 @@ CLASS lcl_deployer IMPLEMENTATION.
                                               IMPORTING er_role   = DATA(lo_menu)
                                                         et_return = lt_return ).
     IF lo_menu IS NOT BOUND.
-      r = |ERROR: role menu not changeable{ return_errors( lt_return ) }|.
+      r = fail( |ERROR: role menu not changeable{ return_errors( lt_return ) }| ).
       RETURN.
     ENDIF.
     LOOP AT lt_nodes INTO DATA(lv_node).
@@ -1572,7 +1581,7 @@ CLASS lcl_deployer IMPLEMENTATION.
     r = COND #( WHEN menu_nodes( ) IS INITIAL AND role_exists( ) = abap_true
                   THEN |Catalog node(s) removed from the menu of { p_role }, authorizations merged | &&
                        |(generation rc { lv_generate_rc }){ lv_record }|
-                ELSE |ERROR: catalog node(s) still in the menu of { p_role }{ return_errors( lt_return ) }| ).
+                ELSE fail( |ERROR: catalog node(s) still in the menu of { p_role }{ return_errors( lt_return ) }| ) ).
   ENDMETHOD.
 
 
@@ -1598,7 +1607,7 @@ CLASS lcl_deployer IMPLEMENTATION.
     COMMIT WORK.
     r = COND #( WHEN role_exists( ) = abap_false AND lv_rc = 0 AND lv_error IS INITIAL
                   THEN |Role { p_role } deleted{ lv_record }|
-                ELSE |ERROR: role { p_role } not deleted (rc { lv_rc }, flag { lv_error })| ).
+                ELSE fail( |ERROR: role { p_role } not deleted (rc { lv_rc }, flag { lv_error })| ) ).
   ENDMETHOD.
 
 
@@ -1691,7 +1700,7 @@ CLASS lcl_deployer IMPLEMENTATION.
             |{ lv_added } reference(s) added, { lv_removed } removed - LOCAL in client { sy-mandt }, | &&
             |not transported|.
       CATCH cx_root INTO DATA(lx).
-        r = |ERROR business catalog { p_bcat }: { exception_text( lx ) }|.
+        r = fail( |ERROR business catalog { p_bcat }: { exception_text( lx ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1744,12 +1753,12 @@ CLASS lcl_deployer IMPLEMENTATION.
     r = COND #( WHEN lv_assigned = abap_true AND lv_compared = abap_true
                   THEN |Role { p_role } assigned to { lv_user }, profile { lv_profile } in the user master, cache cleared|
                 WHEN lv_assigned = abap_true
-                  THEN |ERROR: role assigned, but profile { lv_profile } not in the user master (run PFUD)|
-                WHEN lv_rc = 1 THEN `ERROR: central user administration active - assign in the CUA`
-                WHEN lt_unauthorized IS NOT INITIAL THEN `ERROR: no authorization to assign the role`
-                WHEN lt_enqueued IS NOT INITIAL THEN `ERROR: user or role locked`
-                WHEN lt_not_existing IS NOT INITIAL THEN `ERROR: user or role does not exist`
-                ELSE |ERROR: not assigned (rc { lv_rc })| ).
+                  THEN fail( |ERROR: role assigned, but profile { lv_profile } not in the user master (run PFUD)| )
+                WHEN lv_rc = 1 THEN fail( `ERROR: central user administration active - assign in the CUA` )
+                WHEN lt_unauthorized IS NOT INITIAL THEN fail( `ERROR: no authorization to assign the role` )
+                WHEN lt_enqueued IS NOT INITIAL THEN fail( `ERROR: user or role locked` )
+                WHEN lt_not_existing IS NOT INITIAL THEN fail( `ERROR: user or role does not exist` )
+                ELSE fail( |ERROR: not assigned (rc { lv_rc })| ) ).
   ENDMETHOD.
 
 
@@ -1801,9 +1810,9 @@ CLASS lcl_deployer IMPLEMENTATION.
     SELECT SINGLE @abap_true FROM agr_users WHERE agr_name = @p_role AND uname = @lv_user
       INTO @DATA(lv_still).
     r = COND #( WHEN lv_still = abap_false AND lv_rc = 0 THEN |Role { p_role } removed from { lv_user }|
-                WHEN lt_unauthorized IS NOT INITIAL THEN `ERROR: no authorization to change the assignment`
-                WHEN lt_enqueued IS NOT INITIAL THEN `ERROR: user or role locked`
-                ELSE |ERROR: assignment not removed (rc { lv_rc }){ return_errors( CONV #( lt_return ) ) }| ).
+                WHEN lt_unauthorized IS NOT INITIAL THEN fail( `ERROR: no authorization to change the assignment` )
+                WHEN lt_enqueued IS NOT INITIAL THEN fail( `ERROR: user or role locked` )
+                ELSE fail( |ERROR: assignment not removed (rc { lv_rc }){ return_errors( CONV #( lt_return ) ) }| ) ).
   ENDMETHOD.
 
 
@@ -1863,7 +1872,7 @@ CLASS lcl_deployer IMPLEMENTATION.
         CALL FUNCTION 'LIST_FREE_MEMORY'.
         r = `; UI5 app index recalculated`.
       CATCH cx_root INTO DATA(lx_idx).
-        r = |; ERROR app index: { exception_text( lx_idx ) }|.
+        r = fail( |; ERROR app index: { exception_text( lx_idx ) }| ).
     ENDTRY.
   ENDMETHOD.
 
@@ -2005,6 +2014,14 @@ CLASS lcl_deployer IMPLEMENTATION.
                                 `skipped. Ask the role administration or let it run the step.`
       WHEN 'CONTENT_ERROR' THEN `Hint only: the input is incomplete or inconsistent - nothing of it is created.`
       ELSE `` ).
+  ENDMETHOD.
+
+
+  METHOD fail.
+    " an action failed: EXECUTE( ) sets FAILED of the row from MV_FAILED, never from the result text
+    " (a name may contain "error"); the text keeps its ERROR prefix for the reader
+    mv_failed = abap_true.
+    r = i_text.
   ENDMETHOD.
 
 
