@@ -138,6 +138,9 @@
 *&                request removed first), UNINST_REPO registration; with all
 *&                repositories also the root tree (the empty root package
 *&                stays)
+*&  UNINST_LOCKED objects of the repository are locked in another open
+*&                request: nothing of it is deleted, the row says which
+*&                request to release (SE09); the repositories it uses wait
 *&  UNINST_AUTH_KEPT authorization objects (and their fields) that a role
 *&                or SU24 values outside the repositories still use: they
 *&                stay, the rest of the repository is gone
@@ -291,10 +294,14 @@
 *& ZAIK_INSTALL_AND_REPAIR (IMPORT issues ... after SUBMIT).
 *& P_NODISP runs without ALV (for SUBMIT from tests).
 *&
-*& Dialog without popups: the repositories are check boxes on the screen
-*& (from the descriptor of P_URL), a real run executes the SAFE steps;
-*& P_FORCE ("do everything needed") is the go for all CRITICAL steps,
-*& otherwise they stay open (GO NEEDED, click on the row).
+*& Dialog: the repositories are check boxes on the screen (from the
+*& descriptor of P_URL; in uninstall mode with their state - installed,
+*& number of objects - read from their packages), a real run executes the
+*& SAFE steps; P_FORCE ("do everything needed") is the go for all CRITICAL
+*& steps, otherwise they stay open (GO NEEDED, click on the row). The only
+*& popup: a real uninstall asks for confirmation (dialog only, not in jobs
+*& or SUBMIT). Uninstall removes the Fiori content up to the last step
+*& (role and assignment too) unless a lower step is chosen.
 *&---------------------------------------------------------------------*
 REPORT zaik_install_and_repair.
 
@@ -304,6 +311,7 @@ DATA gv_repo     TYPE c LENGTH 40.    " for S_REPO (repository names of the inst
 DATA gv_desc_url TYPE string.         " repository whose descriptor defaults are on the screen
 DATA gv_repo_key TYPE string.         " mode and URL for which the repository check boxes got defaults
 DATA gv_load     TYPE abap_bool.      " descriptor requested on the screen ("Load" or Enter)
+DATA gv_mode_click TYPE abap_bool.    " the user switched the mode: the Fiori step gets the mode's default
 
 " Single source: all labels are set in INITIALIZATION (no text pool, no
 " DDIC objects needed), so the report can be copied into any system.
@@ -851,6 +859,10 @@ CLASS lcl_kit DEFINITION FINAL.
     CLASS-METHODS apply_defaults IMPORTING i_proposals TYPE abap_bool.
     CLASS-METHODS screen_output.
     CLASS-METHODS screen_check.
+    CLASS-METHODS screen_repo_state IMPORTING i_package TYPE devclass
+                                    EXPORTING e_exists  TYPE abap_bool
+                                              e_objects TYPE i.
+    CLASS-METHODS confirm_uninstall.
     CLASS-METHODS show_help IMPORTING i_field TYPE csequence.
     METHODS run.
     " one run per system: lock E_TABLE on the report name (empty = locked, else the holder)
@@ -1332,6 +1344,13 @@ CLASS lcl_kit DEFINITION FINAL.
                          RETURNING VALUE(r) TYPE string.
     METHODS find_deletion_flag.
     METHODS find_foreign_locks.
+    METHODS tree_locks IMPORTING i_package TYPE devclass RETURNING VALUE(r) TYPE string.
+    METHODS add_log IMPORTING i_prio     TYPE i
+                              i_kind     TYPE string
+                              i_category TYPE csequence
+                              i_name     TYPE sobj_name
+                              it_lines   TYPE string_table.
+    METHODS log_summary IMPORTING it_lines TYPE string_table RETURNING VALUE(r) TYPE string.
     METHODS clear_deletion_flag IMPORTING i_object TYPE trobjtype i_name TYPE sobj_name i_test TYPE abap_bool
                                 RETURNING VALUE(r) TYPE string.
     METHODS delete_object_tables IMPORTING i_object TYPE trobjtype i_name TYPE sobj_name i_test TYPE abap_bool
@@ -1426,8 +1445,28 @@ CLASS lcl_kit IMPLEMENTATION.
         MESSAGE lcl_descriptor=>gv_error TYPE 'S' DISPLAY LIKE 'W'.
       ENDIF.
     ENDIF.
+    " Fiori block: install deploys up to a step, uninstall removes up to a step - by default
+    " everything (role and assignment too); set when the user switches the mode, not for SUBMIT
+    IF p_uninst = abap_true.
+      t_b03   = 'Fiori apps: remove up to step (app deployer, all apps)'.
+      t_lpdev = 'Developer: catalog, launchpad app, SU24 values'.
+      t_lpbas = '... and Basis: role and business catalog (if created by the kit)'.
+      t_lpusr = '... and My user: role assignment - everything (default)'.
+    ELSE.
+      t_b03   = 'Fiori apps: deploy up to step (app deployer, all apps)'.
+      t_lpdev = 'Developer: catalog, launchpad app, SU24 values'.
+      t_lpbas = '... and Basis: role with the catalogs, business catalog'.
+      t_lpusr = '... and My user: assign the role to the user'.
+    ENDIF.
+    IF gv_mode_click = abap_true.
+      gv_mode_click = abap_false.
+      p_lpdev = xsdbool( p_uninst = abap_false ).
+      p_lpbas = abap_false.
+      p_lpusr = p_uninst.
+    ENDIF.
     " repositories of the descriptor as check boxes: defaults once per mode and URL (install: the
-    " required ones; uninstall: all), the labels every time
+    " required ones; uninstall: the installed ones), the labels every time - in uninstall mode with
+    " the state read from the repository's package tree
     DATA(lt_repos) = COND #( WHEN gv_load = abap_true THEN lcl_descriptor=>gs-repositories ).
     DATA(lv_repo_key) = |{ p_uninst }{ p_url }|.
     DO 8 TIMES.
@@ -1444,10 +1483,35 @@ CLASS lcl_kit IMPLEMENTATION.
         CONTINUE.
       ENDIF.
       DATA(ls_repo) = lt_repos[ lv_index ].
-      <lv_label> = |{ ls_repo-name } ({ COND string( WHEN ls_repo-optional = abap_true THEN `optional` ELSE `required` ) }): | &&
-                   |{ ls_repo-description }|.
+      DATA lv_exists  TYPE abap_bool.
+      DATA lv_objects TYPE i.
+      CLEAR: lv_exists, lv_objects.
+      IF p_uninst = abap_true.
+        screen_repo_state( EXPORTING i_package = CONV #( to_upper( condense( ls_repo-package ) ) )
+                           IMPORTING e_exists  = lv_exists
+                                     e_objects = lv_objects ).
+        " a repository others depend on goes after them
+        DATA(lv_needed) = abap_false.
+        LOOP AT lt_repos INTO DATA(ls_other).
+          LOOP AT ls_other-depends_on INTO DATA(lv_dep).
+            IF to_upper( condense( lv_dep ) ) = to_upper( condense( ls_repo-name ) ).
+              lv_needed = abap_true.
+            ENDIF.
+          ENDLOOP.
+        ENDLOOP.
+        <lv_label> = |{ ls_repo-name }: | &&
+                     COND string( WHEN lv_objects > 0 THEN |installed, { lv_objects } object(s)|
+                                  WHEN lv_exists = abap_true THEN `only empty packages`
+                                  ELSE `not installed` ) &&
+                     COND string( WHEN lv_needed = abap_true AND lv_exists = abap_true THEN ` (uninstalled last)` ) &&
+                     | - { ls_repo-description }|.
+      ELSE.
+        <lv_label> = |{ ls_repo-name } ({ COND string( WHEN ls_repo-optional = abap_true THEN `optional` ELSE `required` ) }): | &&
+                     |{ ls_repo-description }|.
+      ENDIF.
       IF gv_repo_key <> lv_repo_key.
-        <lv_check> = xsdbool( p_uninst = abap_true OR ls_repo-optional = abap_false ).
+        <lv_check> = xsdbool( ( p_uninst = abap_true AND lv_exists = abap_true )
+                           OR ( p_uninst = abap_false AND ls_repo-optional = abap_false ) ).
       ELSEIF p_inst = abap_true AND ls_repo-optional = abap_false.
         <lv_check> = abap_true.
       ENDIF.
@@ -1478,6 +1542,9 @@ CLASS lcl_kit IMPLEMENTATION.
       CLEAR: gv_desc_url, gv_repo_key, p_all, p_tplac, p_tplnac, p_fac, p_facnac, p_role, p_rolds, p_bcat, s_pref[].
       gv_load = abap_true.
       RETURN.
+    ELSEIF sscrfields-ucomm = 'MODE'.
+      gv_mode_click = abap_true.    " PBO sets the Fiori step of the new mode
+      RETURN.
     ELSEIF sscrfields-ucomm IS INITIAL.
       gv_load = abap_true.    " Enter
     ENDIF.
@@ -1488,11 +1555,82 @@ CLASS lcl_kit IMPLEMENTATION.
       MESSAGE `Read the installation descriptor first: button Load (or Enter)` TYPE 'E'.
     ENDIF.
     " a real run in a root package with change recording needs a request: every change is recorded
-    CHECK sscrfields-ucomm = 'ONLI'.
-    CHECK p_test = abap_false AND p_trkorr IS INITIAL AND p_all IS NOT INITIAL.
-    SELECT SINGLE korrflag FROM tdevc WHERE devclass = @p_all INTO @DATA(lv_record).
-    IF lv_record = abap_true.
-      MESSAGE |Package { p_all } records changes: enter a request (or start a test run)| TYPE 'E'.
+    CHECK sscrfields-ucomm = 'ONLI' OR sscrfields-ucomm = 'SJOB'.
+    IF p_test = abap_false AND p_trkorr IS INITIAL AND p_all IS NOT INITIAL.
+      SELECT SINGLE korrflag FROM tdevc WHERE devclass = @p_all INTO @DATA(lv_record).
+      IF lv_record = abap_true.
+        MESSAGE |Package { p_all } records changes: enter a request (or start a test run)| TYPE 'E'.
+      ENDIF.
+    ENDIF.
+    " a real uninstall in the dialog: one confirmation (jobs and SUBMIT pass their parameters)
+    IF p_uninst = abap_true AND p_test = abap_false AND p_nodisp = abap_false
+       AND sy-batch = abap_false AND sy-calld = abap_false.
+      confirm_uninstall( ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD screen_repo_state.
+    " state of a repository for the uninstall screen: package there, objects in its tree (without
+    " packages and without objects already deleted in an open request) - as the uninstall counts
+    CLEAR: e_exists, e_objects.
+    SELECT SINGLE @abap_true FROM tdevc WHERE devclass = @i_package INTO @e_exists.
+    CHECK e_exists = abap_true.
+    DATA lr_tree TYPE RANGE OF devclass.
+    DATA lt_tree TYPE STANDARD TABLE OF devclass WITH EMPTY KEY.
+    lt_tree = VALUE #( ( i_package ) ).
+    DATA(lv_index) = 1.
+    WHILE lv_index <= lines( lt_tree ).
+      DATA(lv_parent) = lt_tree[ lv_index ].
+      SELECT devclass FROM tdevc WHERE parentcl = @lv_parent INTO TABLE @DATA(lt_sub).
+      APPEND LINES OF lt_sub TO lt_tree.
+      lv_index += 1.
+    ENDWHILE.
+    lr_tree = VALUE #( FOR lv_pkg IN lt_tree ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
+    SELECT COUNT(*) FROM tadir
+      WHERE pgmid = 'R3TR' AND object <> 'DEVC' AND devclass IN @lr_tree AND delflag = @space
+      INTO @e_objects.
+  ENDMETHOD.
+
+
+  METHOD confirm_uninstall.
+    " what goes, in the user's words; the default answer is Cancel
+    DATA lt_names TYPE string_table.
+    DATA lv_answer TYPE c LENGTH 1.
+    DATA(lt_repos) = lcl_descriptor=>gs-repositories.
+    DO 8 TIMES.
+      DATA(lv_index) = sy-index.
+      DATA(lv_check_name) = |P_R{ lv_index }|.
+      ASSIGN (lv_check_name) TO FIELD-SYMBOL(<lv_check>).
+      IF <lv_check> IS ASSIGNED AND <lv_check> = abap_true AND lv_index <= lines( lt_repos ).
+        APPEND condense( lt_repos[ lv_index ]-name ) TO lt_names.
+      ENDIF.
+      UNASSIGN <lv_check>.
+    ENDDO.
+    DATA(lv_question) = |Uninstall { COND string( WHEN lt_names IS INITIAL THEN `the selected repositories`
+                                                  ELSE concat_lines_of( table = lt_names sep = `, ` ) ) }? | &&
+                        |Deletes their objects with all data, scheduled jobs, application logs and Fiori content| &&
+                        COND string( WHEN p_lpdev = abap_false THEN ` incl. role` ) &&
+                        COND string( WHEN p_trkorr IS NOT INITIAL THEN |; recorded in request { p_trkorr }| ) &&
+                        |. Not reversible.| &&
+                        COND string( WHEN p_force = abap_false
+                                     THEN ` Without "Do everything needed" each CRITICAL step waits for a click.` ).
+    CALL FUNCTION 'POPUP_TO_CONFIRM'
+      EXPORTING
+        titlebar              = 'Uninstall'
+        text_question         = lv_question
+        text_button_1         = 'Uninstall'
+        icon_button_1         = 'ICON_DELETE'
+        text_button_2         = 'Cancel'
+        icon_button_2         = 'ICON_CANCEL'
+        default_button        = '2'
+        display_cancel_button = abap_false
+      IMPORTING
+        answer                = lv_answer
+      EXCEPTIONS
+        OTHERS                = 1.
+    IF sy-subrc <> 0 OR lv_answer <> '1'.
+      MESSAGE `Uninstall cancelled - nothing was changed` TYPE 'E'.
     ENDIF.
   ENDMETHOD.
 
@@ -1516,8 +1654,11 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'P_UNINST'.
         lv_what = `Removes the selected repositories in reverse order: launchpad content first, then all ` &&
                   `objects including table data (abapGit purge), the empty packages and the abapGit ` &&
-                  `registration. The launchpad and SU24 content of the installation descriptor is deleted first. ` &&
-                  `The empty root package stays.`.
+                  `registration. The launchpad and SU24 content of the installation descriptor is deleted first ` &&
+                  `- in the dialog by default up to the last Fiori step (role and assignment too; choose a lower ` &&
+                  `step if you may not change roles). The empty root package stays. In uninstall mode the screen ` &&
+                  `shows per repository whether it is installed (objects in its package tree); the installed ones ` &&
+                  `are selected. A real uninstall in the dialog asks for confirmation once.`.
         lv_critical = `Yes: every uninstall step is CRITICAL and runs only with P_FORCE or a click on the row.`.
         lv_reversible = `Only by a new installation (table data is lost).`.
         lv_transport = `The deletions are recorded in the request - a transport deletes them in the follow-on ` &&
@@ -1797,7 +1938,7 @@ CLASS lcl_kit IMPLEMENTATION.
       IF lv_round > 1.
         " keep what the previous round repaired or tried
         LOOP AT mt_issues INTO DATA(ls_done)
-             WHERE result IS NOT INITIAL OR category = 'PULL_LOG' OR category = 'UNINST_LOG'
+             WHERE result IS NOT INITIAL OR category = 'PULL_LOG' OR category = 'UNINST_LOG' OR category = 'LOG_DETAIL'
                 OR category = 'UNINST_LP_REF'.
           APPEND ls_done TO lt_history.
         ENDLOOP.
@@ -1852,7 +1993,8 @@ CLASS lcl_kit IMPLEMENTATION.
     " earlier rounds: kept unless the last round has a row for the same finding (no doubles). An
     " error of an earlier round whose finding the last round no longer has was resolved by a later
     " round (e.g. a pull that needed a package with change recording first): it no longer counts
-    LOOP AT lt_history ASSIGNING FIELD-SYMBOL(<ls_hist>) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'.
+    LOOP AT lt_history ASSIGNING FIELD-SYMBOL(<ls_hist>) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'
+                                                         AND category <> 'LOG_DETAIL'.
       IF line_exists( mt_issues[ category = <ls_hist>-category obj_name = <ls_hist>-obj_name ] ).
         DELETE lt_history.
       ELSEIF is_error( <ls_hist> ) = abap_true.
@@ -1872,7 +2014,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
     " log rows of several rounds: each message once
     DATA lt_seen TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
-    LOOP AT mt_issues INTO DATA(ls_log) WHERE category = 'PULL_LOG' OR category = 'UNINST_LOG'.
+    LOOP AT mt_issues INTO DATA(ls_log) WHERE category = 'PULL_LOG' OR category = 'UNINST_LOG' OR category = 'LOG_DETAIL'.
       INSERT |{ ls_log-category }{ ls_log-obj_name }{ ls_log-info }| INTO TABLE lt_seen.
       IF sy-subrc <> 0.
         DELETE mt_issues.
@@ -2036,7 +2178,7 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_hint)  = 0.
     DATA(lv_ok)    = 0.
     DATA(lv_warn)  = 0.
-    LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG'
+    LOOP AT mt_issues INTO DATA(ls_issue) WHERE category <> 'PULL_LOG' AND category <> 'UNINST_LOG' AND category <> 'LOG_DETAIL'
                                             AND category NP 'PLAN_*'.
       IF ls_issue-result CS 'GO NEEDED'.
         lv_go += 1.
@@ -2558,6 +2700,12 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `request (the request was released or deleted) via TR_TADIR_INTERFACE. Otherwise CTS ` &&
                                  `still treats the name as recorded: a new package demands change recording, a new ` &&
                                  `object finds no task. Not recorded (nothing to transport). Reversible: not needed.`
+      WHEN 'UNINST_LOCKED'  THEN `Uninstall stopped for this repository before anything was deleted: objects of it are ` &&
+                                 `locked in another open request than P_TRKORR, and CTS would refuse to record their ` &&
+                                 `deletion in P_TRKORR. Release that request in SE09 (or enter it as P_TRKORR) and start ` &&
+                                 `the uninstall again. The repositories it uses wait for it. Changes nothing.`
+      WHEN 'LOG_DETAIL'     THEN `abapGit message behind the summary row above it (PULL_LOG, UNINST_LOG). Hidden by ` &&
+                                 `the list filter on Category; remove the filter to see all messages. Changes nothing.`
       WHEN 'LOCK_FOREIGN'   THEN `Hint only: objects of the installation are locked in another open request than ` &&
                                  `P_TRKORR. CTS records their deletion (uninstall) or new version (pull) only there and ` &&
                                  `refuses P_TRKORR ("No task for editing objects", "Change recording must be activated"). ` &&
@@ -3879,12 +4027,12 @@ CLASS lcl_kit IMPLEMENTATION.
       r = fail( |{ r }ERROR: pull: { lv_error }| ).
       RETURN.
     ENDIF.
-    DATA(lv_errors) = 0.
+    DATA lt_errors TYPE string_table.
     LOOP AT lt_messages INTO DATA(lv_message) WHERE table_line CP 'E *' OR table_line CP 'A *'.
-      lv_errors += 1.
-      add( i_prio = 3 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = CONV #( p_kitpkg )
-           i_info = lv_message ).
+      APPEND lv_message TO lt_errors.
     ENDLOOP.
+    DATA(lv_errors) = lines( lt_errors ).
+    add_log( i_prio = 3 i_kind = c_install i_category = 'PULL_LOG' i_name = CONV #( p_kitpkg ) it_lines = lt_errors ).
     r = COND #( WHEN lv_errors > 0 THEN fail( |{ r }ERROR: pulled with { lv_errors } error(s), see PULL_LOG| )
                 ELSE |{ r }pulled| ).
   ENDMETHOD.
@@ -6366,9 +6514,8 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       CHECK NOT line_exists( lt_seen[ table_line = lv_message ] ).
       APPEND lv_message TO lt_seen.
-      add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
-           i_info = lv_message ).
     ENDLOOP.
+    add_log( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_name = i_name it_lines = lt_seen ).
     IF lv_harmless > 0.
       add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
            i_info = |{ lv_harmless } message(s) on translations of package texts ignored (known abapGit limit, harmless)| ).
@@ -6504,10 +6651,7 @@ CLASS lcl_kit IMPLEMENTATION.
                     |{ COND string( WHEN lv_left > 0
                                     THEN | but { lv_left } authorization object(s) kept for roles| ) })| ).
     ELSE.
-      LOOP AT lt_messages INTO DATA(lv_message).
-        add( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_object = 'DEVC' i_name = i_name
-             i_info = lv_message ).
-      ENDLOOP.
+      add_log( i_prio = 2 i_kind = c_install i_category = 'PULL_LOG' i_name = i_name it_lines = lt_messages ).
     ENDIF.
     " decisive is what is left, not abapGit's message about an object that is gone anyway
     r = COND #( WHEN lv_left > 0 THEN fail( |ERROR: { lv_left } object(s) left, { lv_error } (see PULL_LOG)| )
@@ -6887,7 +7031,7 @@ CLASS lcl_kit IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    find_foreign_locks( ).
+    " locks in other requests: per repository below (UNINST_LOCKED), it stops before anything is deleted
     " all deployment data before anything is deleted (the purge removes the service bindings and job
     " catalogs that tie it to a repository)
     read_descriptors( ).
@@ -6924,6 +7068,17 @@ CLASS lcl_kit IMPLEMENTATION.
       IF line_exists( lt_waiting[ table_line = ls_repo-name ] ).
         add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_WAITING' i_object = 'DEVC' i_name = lv_name
              i_info = |{ ls_repo-name } waits: the repositories that use it are uninstalled first| ).
+        CONTINUE.
+      ENDIF.
+      " objects locked in another open request: CTS would refuse the deletion object by object (dozens
+      " of abapGit errors) - stop before anything of the repository is deleted, with what to do
+      DATA(lv_locks) = COND string( WHEN lv_exists = abap_true THEN tree_locks( ls_repo-package ) ).
+      IF lv_locks IS NOT INITIAL.
+        add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LOCKED' i_object = 'DEVC' i_name = lv_name
+             i_warn = abap_true
+             i_info = |{ ls_repo-name }: nothing deleted - { lv_locks }. Release it in SE09 (or enter it as | &&
+                      |request) and start the uninstall again| ).
+        APPEND LINES OF ls_repo-depends TO lt_waiting.
         CONTINUE.
       ENDIF.
 
@@ -7103,12 +7258,7 @@ CLASS lcl_kit IMPLEMENTATION.
     remove_ghosts( lv_package ).
     IF lv_registered = abap_true.
       PERFORM repo_purge IN PROGRAM (lv_pool) USING lv_package p_trkorr CHANGING lt_messages lv_error.
-      SORT lt_messages.
-      DELETE ADJACENT DUPLICATES FROM lt_messages.
-      LOOP AT lt_messages INTO DATA(lv_message).
-        add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LOG' i_object = 'DEVC' i_name = i_name
-             i_info = lv_message ).
-      ENDLOOP.
+      add_log( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_LOG' i_name = i_name it_lines = lt_messages ).
     ENDIF.
 
     DATA(lv_rest) = ``.
@@ -7139,6 +7289,12 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     " fewer objects left = progress: the next round goes on (an object may only go once another
     " one is gone, e.g. an authorization field after its authorization object); none = error
+    DATA(lv_locks) = COND string( WHEN lv_left >= lv_before AND lv_left > 0 THEN tree_locks( lv_package ) ).
+    IF lv_locks IS NOT INITIAL.
+      r = fail( |ERROR: nothing deleted - { lv_locks }: release it in SE09 (or enter it as request) and | &&
+                |start the uninstall again| ).
+      RETURN.
+    ENDIF.
     r = COND #( WHEN lv_left >= lv_before AND lv_left > 0
                 THEN fail( |ERROR: { lv_left } of { lv_before } object(s) left| ) &&
                      COND string( WHEN lv_error IS NOT INITIAL THEN |, { lv_error }| ) &&
@@ -7330,6 +7486,120 @@ CLASS lcl_kit IMPLEMENTATION.
                     |Release it or merge it into P_TRKORR (SE09) before (un)installing| ).
       CLEAR lv_owner.
     ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD tree_locks.
+    " objects of the package tree locked in another open request than P_TRKORR (a task counts for
+    " its request): "N object(s) locked in open request X (OWNER)", several requests joined by "; "
+    TYPES: BEGIN OF ty_key,
+             object   TYPE trobjtype,
+             obj_name TYPE trobj_name,
+           END OF ty_key.
+    TYPES: BEGIN OF ty_req,
+             request TYPE trkorr,
+             owner   TYPE tr_as4user,
+             count   TYPE i,
+           END OF ty_req.
+    DATA lt_keys TYPE STANDARD TABLE OF ty_key WITH EMPTY KEY.
+    DATA lt_req  TYPE SORTED TABLE OF ty_req WITH UNIQUE KEY request.
+    DATA lr_tree TYPE RANGE OF devclass.
+    lr_tree = VALUE #( FOR lv_pack IN subtree( i_package ) ( sign = 'I' option = 'EQ' low = lv_pack ) ).
+    CHECK lr_tree IS NOT INITIAL.
+    SELECT object, obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_dir).
+    lt_keys = VALUE #( FOR ls_dir IN lt_dir ( object = ls_dir-object obj_name = ls_dir-obj_name ) ).
+    CHECK lt_keys IS NOT INITIAL.
+    SELECT e~trkorr, h~strkorr, h~as4user, e~object, e~obj_name
+      FROM e071 AS e INNER JOIN e070 AS h ON h~trkorr = e~trkorr
+      FOR ALL ENTRIES IN @lt_keys
+      WHERE e~pgmid = 'R3TR' AND e~object = @lt_keys-object AND e~obj_name = @lt_keys-obj_name
+        AND h~trstatus IN ('D','L')
+      INTO TABLE @DATA(lt_locks).
+    LOOP AT lt_locks INTO DATA(ls_lock).
+      DATA(lv_request) = COND trkorr( WHEN ls_lock-strkorr IS NOT INITIAL THEN ls_lock-strkorr ELSE ls_lock-trkorr ).
+      CHECK lv_request <> p_trkorr.
+      READ TABLE lt_req ASSIGNING FIELD-SYMBOL(<ls_req>) WITH KEY request = lv_request.
+      IF sy-subrc <> 0.
+        INSERT VALUE #( request = lv_request owner = ls_lock-as4user ) INTO TABLE lt_req ASSIGNING <ls_req>.
+      ENDIF.
+      <ls_req>-count += 1.
+    ENDLOOP.
+    LOOP AT lt_req INTO DATA(ls_req).
+      r = |{ r }{ COND string( WHEN r IS NOT INITIAL THEN `; ` ) }{ ls_req-count } object(s) locked in open | &&
+          |request { ls_req-request } ({ ls_req-owner })|.
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD add_log.
+    " abapGit messages: one readable summary row (which objects, why, what to do); the messages
+    " themselves follow as LOG_DETAIL rows - saved with the run, hidden in the list by a filter
+    CHECK it_lines IS NOT INITIAL.
+    add( i_prio = i_prio i_kind = i_kind i_category = i_category i_object = 'DEVC' i_name = i_name
+         i_info = log_summary( it_lines ) ).
+    LOOP AT it_lines INTO DATA(lv_line).
+      add( i_prio = i_prio i_kind = i_kind i_category = 'LOG_DETAIL' i_object = 'DEVC' i_name = i_name
+           i_info = lv_line ).
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD log_summary.
+    " abapGit messages look like "E BDEF ZR_X Deletion of object ZR_X failed": count the objects with
+    " errors, name three, and give the cause - for a lock in another request with what to do
+    DATA lt_objects TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    DATA lv_request TYPE trkorr.
+    DATA lv_cause   TYPE string.
+    DATA lv_first   TYPE string.
+    DATA lv_errors  TYPE i.
+    LOOP AT it_lines INTO DATA(lv_line) WHERE table_line CP 'E *' OR table_line CP 'A *'.
+      lv_errors += 1.
+      FIND PCRE `^[EA] ([A-Z0-9]{4}) (\S+) (.*)$` IN lv_line SUBMATCHES DATA(lv_type) DATA(lv_name) DATA(lv_text).
+      IF sy-subrc = 0.
+        INSERT |{ lv_type } { lv_name }| INTO TABLE lt_objects.
+      ELSE.
+        lv_text = lv_line+2.
+      ENDIF.
+      IF lv_request IS INITIAL.
+        FIND PCRE `locked in request (\w+)` IN lv_line SUBMATCHES DATA(lv_locked).
+        IF sy-subrc = 0.
+          lv_request = lv_locked.
+        ENDIF.
+      ENDIF.
+      " the generic "Deletion of object ... failed" names no cause: prefer the first specific text
+      IF lv_cause IS INITIAL AND lv_text NP '*of object * failed*'.
+        lv_cause = lv_text.
+      ENDIF.
+      IF lv_first IS INITIAL.
+        lv_first = lv_text.
+      ENDIF.
+      CLEAR: lv_type, lv_name, lv_text, lv_locked.
+    ENDLOOP.
+    DATA(lv_details) = |({ lines( it_lines ) } abapGit message(s): Category LOG_DETAIL, hidden by the list filter)|.
+    IF lv_errors = 0.
+      r = |abapGit: no errors { lv_details }|.
+      RETURN.
+    ENDIF.
+    DATA(lv_examples) = ``.
+    LOOP AT lt_objects INTO DATA(lv_object) TO 3.
+      lv_examples = |{ lv_examples }{ COND string( WHEN lv_examples IS NOT INITIAL THEN `, ` ) }{ lv_object }|.
+    ENDLOOP.
+    DATA(lv_what) = COND string( WHEN lt_objects IS NOT INITIAL
+                                 THEN |{ lines( lt_objects ) } object(s) failed (e.g. { lv_examples })|
+                                 ELSE |{ lv_errors } error(s)| ).
+    IF lv_request IS NOT INITIAL.
+      " a task counts for its request
+      SELECT SINGLE strkorr, as4user FROM e070 WHERE trkorr = @lv_request INTO @DATA(ls_request).
+      IF ls_request-strkorr IS NOT INITIAL.
+        lv_request = ls_request-strkorr.
+      ENDIF.
+      r = |{ lv_what }: locked in open request { lv_request } ({ ls_request-as4user }) - release it in SE09 | &&
+          |(or enter it as request) and start the run again { lv_details }|.
+      RETURN.
+    ENDIF.
+    r = |{ lv_what }: { COND string( WHEN lv_cause IS NOT INITIAL THEN lv_cause ELSE lv_first ) } { lv_details }|.
   ENDMETHOD.
 
 
@@ -7738,6 +8008,13 @@ CLASS lcl_kit IMPLEMENTATION.
         mo_alv->get_sorts( )->add_sort( columnname = 'CATEGORY' ).
       CATCH cx_salv_not_found cx_salv_existing cx_salv_data_error.
     ENDTRY.
+    " single abapGit messages behind a summary row (LOG_DETAIL): hidden, the filter shows them again
+    IF line_exists( mt_issues[ category = 'LOG_DETAIL' ] ).
+      TRY.
+          mo_alv->get_filters( )->add_filter( columnname = 'CATEGORY' sign = 'E' option = 'EQ' low = 'LOG_DETAIL' ).
+        CATCH cx_salv_not_found cx_salv_existing cx_salv_data_error.
+      ENDTRY.
+    ENDIF.
 
     SET HANDLER on_link_click FOR mo_alv->get_event( ).
     mo_alv->display( ).
