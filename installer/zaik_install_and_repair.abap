@@ -127,6 +127,11 @@
 *&                step per round - UNINST_LP launchpad content and SU24
 *&                values of the repository (with P_LPBAS/P_LPUSR also the steps
 *&                My user and Basis of the app deployer) first, then
+*&                UNINST_JOB scheduled jobs that run its code (application
+*&                jobs of its job catalogs, jobs with a step of its
+*&                programs; running ones: UNINST_JOB_RUN, the repository
+*&                waits), UNINST_APPLOG application logs of its log
+*&                objects (this client),
 *&                UNINST_OBJ abapGit purge (rest via the
 *&                delete passes, ghosts incl. APIS/AUTH removed), UNINST_PKG
 *&                empty packages bottom-up (TADIR deletion flags of the open
@@ -1143,6 +1148,19 @@ CLASS lcl_kit DEFINITION FINAL.
                         EXPORTING et_objects TYPE string_table
                                   e_users    TYPE string.
     METHODS delete_lp IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
+    " uninstall: scheduled jobs and application logs of a repository, before its purge
+    TYPES: BEGIN OF ty_tree_job,
+             jobname  TYPE btcjob,
+             jobcount TYPE btcjobcnt,
+             status   TYPE btcstatus,
+             apj      TYPE abap_bool,
+           END OF ty_tree_job,
+           tt_tree_job   TYPE STANDARD TABLE OF ty_tree_job WITH EMPTY KEY,
+           tt_log_object TYPE RANGE OF balobj_d.
+    METHODS tree_jobs IMPORTING i_package TYPE devclass RETURNING VALUE(rt) TYPE tt_tree_job.
+    METHODS tree_log_objects IMPORTING i_package TYPE devclass RETURNING VALUE(rt) TYPE tt_log_object.
+    METHODS delete_jobs IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
+    METHODS delete_app_logs IMPORTING i_name TYPE sobj_name i_test TYPE abap_bool RETURNING VALUE(r) TYPE string.
     METHODS find_content.
     METHODS refresh_caches RETURNING VALUE(r) TYPE string.
     METHODS catalog_references IMPORTING i_catalog TYPE string i_broken TYPE abap_bool
@@ -2722,6 +2740,20 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `where it occurs. Not reversible (pull the object again if it was needed).`
       WHEN 'G4BA_NOHASH'    THEN `CRITICAL: deletes a service group created by table copy (no USOBHASH) directly from its ` &&
                                  `tables; activating the binding creates it again properly. Not transported; not reversible.`
+      WHEN 'UNINST_JOB'     THEN `CRITICAL (uninstall): deletes the scheduled jobs (status scheduled or released) that run ` &&
+                                 `code of the repository: application jobs of its job catalogs with SAP's API ` &&
+                                 `CL_APJ_RT_API=>CANCEL_JOB, other jobs with a step that runs one of its programs with ` &&
+                                 `BP_JOB_DELETE. Runs before the purge, which deletes the catalogs and programs (the jobs ` &&
+                                 `would fail). Jobs are local to the system and client, nothing is transported - repeat ` &&
+                                 `the uninstall in every system. Finished jobs stay (SAP's job reorganization removes them). ` &&
+                                 `Not reversible: schedule the jobs again after a new installation.`
+      WHEN 'UNINST_JOB_RUN' THEN `Hint only (uninstall): jobs that run code of the repository are active. The uninstall ` &&
+                                 `of the repository waits - deleting their code would break them. Start the uninstall ` &&
+                                 `again when SM37 shows them finished.`
+      WHEN 'UNINST_APPLOG'  THEN `CRITICAL (uninstall): deletes the application logs (SLG1) of the log objects of the ` &&
+                                 `repository in this client (BAL_DB_DELETE). Runs before the purge, which deletes the ` &&
+                                 `log objects. Logs are data, nothing is transported - other clients and systems keep ` &&
+                                 `theirs (uninstall there or delete them with SLG2). Not reversible.`
       WHEN 'UNINST_OBJ'     THEN `CRITICAL: deletes all objects of the repository incl. table data (abapGit purge, ` &&
                                  `recorded in P_TRKORR - a transport deletes them in the follow-on systems too). Leftover ` &&
                                  `directory entries without object and the deletion flags of the open request are removed ` &&
@@ -3320,6 +3352,138 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_after) = lp_leftovers( lv_package ).
     r = COND #( WHEN lv_after IS INITIAL AND lv_basis_error = abap_false THEN |Deleted: { lv_before }|
                 ELSE fail( |ERROR: left { lv_after }{ lv_errors }| ) ).
+  ENDMETHOD.
+
+
+  METHOD tree_jobs.
+    " scheduled or running jobs that run code of the package tree: application jobs of its job catalogs
+    " (APJ_D_JOB_EXE, read dynamically - older releases have no application jobs) and jobs with a step
+    " that runs one of its programs (TBTCP)
+    DATA lr_tree TYPE RANGE OF devclass.
+    DATA lt_apj_names TYPE STANDARD TABLE OF btcjob WITH EMPTY KEY.
+    lr_tree = VALUE #( FOR lv_pkg IN subtree( i_package ) ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
+    SELECT obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object = 'SAJC' AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_catalogs).
+    IF lt_catalogs IS NOT INITIAL.
+      TRY.
+          SELECT job_name FROM ('APJ_D_JOB_EXE')
+            FOR ALL ENTRIES IN @lt_catalogs
+            WHERE job_catalog_entry = @lt_catalogs-obj_name
+            INTO TABLE @lt_apj_names.
+        CATCH cx_sy_dynamic_osql_error.
+          CLEAR lt_apj_names.
+      ENDTRY.
+    ENDIF.
+    IF lt_apj_names IS NOT INITIAL.
+      SELECT jobname, jobcount, status FROM tbtco
+        FOR ALL ENTRIES IN @lt_apj_names
+        WHERE jobname = @lt_apj_names-table_line AND status IN ('P','S','Z','Y','R')
+        INTO TABLE @DATA(lt_apj).
+      rt = VALUE #( FOR ls_apj IN lt_apj ( jobname = ls_apj-jobname jobcount = ls_apj-jobcount
+                                           status = ls_apj-status apj = abap_true ) ).
+    ENDIF.
+    SELECT obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object = 'PROG' AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_programs).
+    IF lt_programs IS NOT INITIAL.
+      SELECT o~jobname, o~jobcount, o~status FROM tbtcp AS p
+        INNER JOIN tbtco AS o ON o~jobname = p~jobname AND o~jobcount = p~jobcount
+        FOR ALL ENTRIES IN @lt_programs
+        WHERE p~progname = @lt_programs-obj_name AND o~status IN ('P','S','Z','Y','R')
+        INTO TABLE @DATA(lt_classic).
+      LOOP AT lt_classic INTO DATA(ls_classic).
+        IF NOT line_exists( rt[ jobname = ls_classic-jobname jobcount = ls_classic-jobcount ] ).
+          APPEND VALUE #( jobname = ls_classic-jobname jobcount = ls_classic-jobcount status = ls_classic-status )
+            TO rt.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD tree_log_objects.
+    " application log objects (APLO) of the package tree
+    DATA lr_tree TYPE RANGE OF devclass.
+    lr_tree = VALUE #( FOR lv_pkg IN subtree( i_package ) ( sign = 'I' option = 'EQ' low = lv_pkg ) ).
+    SELECT obj_name FROM tadir
+      WHERE pgmid = 'R3TR' AND object = 'APLO' AND devclass IN @lr_tree AND delflag = @space
+      INTO TABLE @DATA(lt_objects).
+    rt = VALUE #( FOR ls_object IN lt_objects ( sign = 'I' option = 'EQ' low = CONV #( ls_object-obj_name ) ) ).
+  ENDMETHOD.
+
+
+  METHOD delete_jobs.
+    " scheduled and released jobs only: running ones make the uninstall wait (UNINST_JOB_RUN)
+    DATA(lt_jobs) = tree_jobs( CONV #( i_name ) ).
+    DELETE lt_jobs WHERE status = 'R' OR status = 'Y'.
+    IF i_test = abap_true.
+      r = |Delete { lines( lt_jobs ) } scheduled job(s) (application jobs: CL_APJ_RT_API=>CANCEL_JOB, | &&
+          |others: BP_JOB_DELETE)|.
+      RETURN.
+    ENDIF.
+    DATA(lv_errors) = ``.
+    LOOP AT lt_jobs INTO DATA(ls_job).
+      IF ls_job-apj = abap_true.
+        TRY.
+            CALL METHOD ('CL_APJ_RT_API')=>('CANCEL_JOB')
+              EXPORTING iv_jobname  = ls_job-jobname
+                        iv_jobcount = ls_job-jobcount.
+          CATCH cx_root INTO DATA(lx_cancel).
+            lv_errors = |{ lv_errors } / { ls_job-jobname }: { lx_cancel->get_text( ) }|.
+        ENDTRY.
+      ELSE.
+        CALL FUNCTION 'BP_JOB_DELETE'
+          EXPORTING  jobcount = ls_job-jobcount
+                     jobname  = ls_job-jobname
+          EXCEPTIONS OTHERS   = 1.
+        IF sy-subrc <> 0.
+          lv_errors = |{ lv_errors } / { ls_job-jobname }: BP_JOB_DELETE failed|.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+    DATA(lt_left) = tree_jobs( CONV #( i_name ) ).
+    DELETE lt_left WHERE status = 'R' OR status = 'Y'.
+    r = COND #( WHEN lt_left IS INITIAL AND lv_errors IS INITIAL THEN |Deleted { lines( lt_jobs ) } scheduled job(s)|
+                ELSE fail( |ERROR: { lines( lt_left ) } scheduled job(s) left{ lv_errors }| ) ).
+  ENDMETHOD.
+
+
+  METHOD delete_app_logs.
+    " application logs of the log objects of the repository in this client, in packages
+    DATA lt_headers TYPE balhdr_t.
+    DATA(lr_objects) = tree_log_objects( CONV #( i_name ) ).
+    " an empty range would select every log of the client
+    IF lr_objects IS INITIAL.
+      r = `No log objects`.
+      RETURN.
+    ENDIF.
+    SELECT COUNT(*) FROM balhdr WHERE object IN @lr_objects INTO @DATA(lv_before).
+    IF i_test = abap_true.
+      r = |Delete { lv_before } application log(s) of { concat_lines_of( table = VALUE string_table(
+            FOR ls_obj IN lr_objects ( CONV #( ls_obj-low ) ) ) sep = `, ` ) } in client { sy-mandt } (BAL_DB_DELETE)|.
+      RETURN.
+    ENDIF.
+    DATA(lv_left) = lv_before.
+    DO.
+      SELECT * FROM balhdr WHERE object IN @lr_objects INTO TABLE @lt_headers UP TO 5000 ROWS.
+      IF lt_headers IS INITIAL.
+        EXIT.
+      ENDIF.
+      CALL FUNCTION 'BAL_DB_DELETE'
+        EXPORTING  i_t_logs_to_delete = lt_headers
+                   i_with_commit_work = abap_true
+                   i_package_size     = 1000
+        EXCEPTIONS OTHERS             = 1.
+      DATA(lv_subrc) = sy-subrc.
+      DATA(lv_last) = lv_left.
+      SELECT COUNT(*) FROM balhdr WHERE object IN @lr_objects INTO @lv_left.
+      IF lv_subrc <> 0 OR lv_left >= lv_last.
+        EXIT.
+      ENDIF.
+    ENDDO.
+    r = COND #( WHEN lv_left = 0 THEN |Deleted { lv_before } application log(s) in client { sy-mandt }|
+                ELSE fail( |ERROR: { lv_left } of { lv_before } application log(s) left (BAL_DB_DELETE)| ) ).
   ENDMETHOD.
 
 
@@ -6639,6 +6803,10 @@ CLASS lcl_kit IMPLEMENTATION.
       WHEN 'LP_CATALOG' OR 'LP_APP' OR 'SU24_MISSING' OR 'SU24_UPDATE' OR 'ROLE_UPDATE' OR 'BCAT_UPDATE' OR 'USER_ASSIGN'.
         lv_result = deployer_item( i_category = cs_issue-category i_object = cs_issue-object
                                    i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'UNINST_JOB'.
+        lv_result = delete_jobs( i_name = cs_issue-obj_name i_test = i_test ).
+      WHEN 'UNINST_APPLOG'.
+        lv_result = delete_app_logs( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'UNINST_LP'.
         lv_result = delete_lp( i_name = cs_issue-obj_name i_test = i_test ).
       WHEN 'G4BA_NOHASH'.
@@ -6765,6 +6933,40 @@ CLASS lcl_kit IMPLEMENTATION.
         ENDLOOP.
         APPEND LINES OF ls_repo-depends TO lt_waiting.
         CONTINUE.
+      ENDIF.
+      " scheduled jobs and application logs of the repository: before the purge, which deletes the job
+      " catalogs, programs and log objects that identify them. A job that runs its code: wait
+      IF lv_exists = abap_true.
+        DATA(lt_tree_jobs) = tree_jobs( ls_repo-package ).
+        DATA(lv_running) = REDUCE i( INIT n = 0 FOR ls_tree_job IN lt_tree_jobs
+                                     WHERE ( status = 'R' OR status = 'Y' ) NEXT n = n + 1 ).
+        IF lv_running > 0.
+          add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_JOB_RUN' i_object = 'DEVC' i_name = lv_name
+               i_warn = abap_true
+               i_info = |{ ls_repo-name }: { lv_running } job(s) running its code - the uninstall of the repository | &&
+                        |waits; start it again when they have ended (SM37)| ).
+          APPEND LINES OF ls_repo-depends TO lt_waiting.
+          CONTINUE.
+        ENDIF.
+        IF lt_tree_jobs IS NOT INITIAL.
+          add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_JOB' i_object = 'DEVC' i_name = lv_name
+               i_info = |{ ls_repo-name }: { lines( lt_tree_jobs ) } scheduled job(s) - deleted before the repository|
+               i_action = 'Delete scheduled jobs' ).
+          APPEND LINES OF ls_repo-depends TO lt_waiting.
+          CONTINUE.
+        ENDIF.
+        DATA(lr_log_objects) = tree_log_objects( ls_repo-package ).
+        IF lr_log_objects IS NOT INITIAL.
+          SELECT COUNT(*) FROM balhdr WHERE object IN @lr_log_objects INTO @DATA(lv_logs).
+          IF lv_logs > 0.
+            add( i_prio = 2 i_kind = c_uninst i_category = 'UNINST_APPLOG' i_object = 'DEVC' i_name = lv_name
+                 i_info = |{ ls_repo-name }: { lv_logs } application log(s) in client { sy-mandt } - | &&
+                          |deleted before the repository|
+                 i_action = 'Delete application logs' ).
+            APPEND LINES OF ls_repo-depends TO lt_waiting.
+            CONTINUE.
+          ENDIF.
+        ENDIF.
       ENDIF.
       DATA(lv_objects)  = COND i( WHEN lv_exists = abap_true THEN lines( release_content( ls_repo-package ) ) ).
       DATA(lv_packages) = COND i( WHEN lv_exists = abap_true THEN lines( subtree( ls_repo-package ) ) ).
