@@ -88,6 +88,13 @@ Uninstall works the same way (mode **Uninstall**, all repositories checked by de
 that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the kit
 (the reports in `$TMP`) stays.
 
+Before the objects of a repository, the uninstall deletes the data that would otherwise be left behind:
+scheduled jobs that run its code (`UNINST_JOB` – application jobs of its job catalogs, other jobs with a step
+of its programs) and the application logs of its log objects in this client (`UNINST_APPLOG`). While such a job
+is running, the repository waits (`UNINST_JOB_RUN`) – start the uninstall again when SM37 shows it finished.
+Finished jobs stay for SAP's job reorganization; jobs and logs of other clients and systems stay as well
+(nothing is transported – uninstall there too).
+
 ### Without dialog (job, tests)
 
 All parameters – including the ones not on the screen (`s_repo`, `p_safe`, `s_go`, `p_nodisp`, `p_verify`,
@@ -259,7 +266,7 @@ The [app deployer](#app-deployer) creates and deletes this content; the installe
 
 - **Install / update / repair** – one engine: an installation is a repair of an empty system. It also removes the
   package `ZAIK` of earlier kit versions once nothing uses it any more (`UNINST_AIK`).
-- **Uninstall** – repositories in reverse order, launchpad content first.
+- **Uninstall** – repositories in reverse order, launchpad content, scheduled jobs and application logs first.
 
 A single app without Git (e.g. while developing it): the [app deployer](#app-deployer) on its own.
 
