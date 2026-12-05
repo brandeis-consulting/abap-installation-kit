@@ -1053,6 +1053,8 @@ CLASS lcl_kit DEFINITION FINAL.
     DATA mv_warnings TYPE i.
     DATA mv_open     TYPE i.
     DATA mo_alv      TYPE REF TO cl_salv_table.
+    " single abapGit messages (LOG_DETAIL): saved with the run, not in the list - double-click the summary row
+    DATA mt_log_details TYPE tt_issue.
     DATA mr_packages TYPE RANGE OF devclass.
     DATA mv_pool       TYPE program.
     DATA mv_pool_error TYPE string.
@@ -1373,6 +1375,8 @@ CLASS lcl_kit DEFINITION FINAL.
     METHODS display.
     METHODS fill_rows.
     METHODS on_link_click FOR EVENT link_click OF cl_salv_events_table IMPORTING row column.
+    METHODS on_double_click FOR EVENT double_click OF cl_salv_events_table IMPORTING row column.
+    METHODS move_log_details.
 ENDCLASS.
 
 
@@ -2704,8 +2708,9 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `locked in another open request than P_TRKORR, and CTS would refuse to record their ` &&
                                  `deletion in P_TRKORR. Release that request in SE09 (or enter it as P_TRKORR) and start ` &&
                                  `the uninstall again. The repositories it uses wait for it. Changes nothing.`
-      WHEN 'LOG_DETAIL'     THEN `abapGit message behind the summary row above it (PULL_LOG, UNINST_LOG). Hidden by ` &&
-                                 `the list filter on Category; remove the filter to see all messages. Changes nothing.`
+      WHEN 'LOG_DETAIL'     THEN `Single abapGit message behind a summary row (PULL_LOG, UNINST_LOG). Saved with the ` &&
+                                 `run (ZAIK_RUN_ITEM), not shown in the result list: double-click the summary row. ` &&
+                                 `Changes nothing.`
       WHEN 'LOCK_FOREIGN'   THEN `Hint only: objects of the installation are locked in another open request than ` &&
                                  `P_TRKORR. CTS records their deletion (uninstall) or new version (pull) only there and ` &&
                                  `refuses P_TRKORR ("No task for editing objects", "Change recording must be activated"). ` &&
@@ -7535,7 +7540,7 @@ CLASS lcl_kit IMPLEMENTATION.
 
   METHOD add_log.
     " abapGit messages: one readable summary row (which objects, why, what to do); the messages
-    " themselves follow as LOG_DETAIL rows - saved with the run, hidden in the list by a filter
+    " themselves follow as LOG_DETAIL rows - saved with the run, shown only by a double-click on the summary row
     CHECK it_lines IS NOT INITIAL.
     add( i_prio = i_prio i_kind = i_kind i_category = i_category i_object = 'DEVC' i_name = i_name
          i_info = log_summary( it_lines ) ).
@@ -7577,7 +7582,7 @@ CLASS lcl_kit IMPLEMENTATION.
       ENDIF.
       CLEAR: lv_type, lv_name, lv_text, lv_locked.
     ENDLOOP.
-    DATA(lv_details) = |({ lines( it_lines ) } abapGit message(s): Category LOG_DETAIL, hidden by the list filter)|.
+    DATA(lv_details) = |(double-click the row: { lines( it_lines ) } abapGit message(s))|.
     IF lv_errors = 0.
       r = |abapGit: no errors { lv_details }|.
       RETURN.
@@ -7896,7 +7901,10 @@ CLASS lcl_kit IMPLEMENTATION.
                                  job_count   = lv_count
                                  trkorr      = p_trkorr ).
     MOVE-CORRESPONDING ls_run TO <ls_head>.
-    LOOP AT mt_issues INTO DATA(ls_issue).
+    " single abapGit messages already moved out of the list are saved as well (after the findings)
+    DATA(lt_all) = mt_issues.
+    APPEND LINES OF mt_log_details TO lt_all.
+    LOOP AT lt_all INTO DATA(ls_issue).
       DATA(lv_line) = sy-tabix.
       APPEND INITIAL LINE TO <lt_items> ASSIGNING FIELD-SYMBOL(<ls_item>).
       DATA(ls_item) = VALUE ty_run_item( run_id   = mv_run_id
@@ -7963,6 +7971,7 @@ CLASS lcl_kit IMPLEMENTATION.
   METHOD display.
     " the result list may stay open for long: other runs may start meanwhile (a click locks again)
     unlock_run( ).
+    move_log_details( ).
     fill_rows( ).
     TRY.
         cl_salv_table=>factory( IMPORTING r_salv_table = mo_alv
@@ -8008,16 +8017,50 @@ CLASS lcl_kit IMPLEMENTATION.
         mo_alv->get_sorts( )->add_sort( columnname = 'CATEGORY' ).
       CATCH cx_salv_not_found cx_salv_existing cx_salv_data_error.
     ENDTRY.
-    " single abapGit messages behind a summary row (LOG_DETAIL): hidden, the filter shows them again
-    IF line_exists( mt_issues[ category = 'LOG_DETAIL' ] ).
-      TRY.
-          mo_alv->get_filters( )->add_filter( columnname = 'CATEGORY' sign = 'E' option = 'EQ' low = 'LOG_DETAIL' ).
-        CATCH cx_salv_not_found cx_salv_existing cx_salv_data_error.
-      ENDTRY.
-    ENDIF.
-
     SET HANDLER on_link_click FOR mo_alv->get_event( ).
+    SET HANDLER on_double_click FOR mo_alv->get_event( ).
     mo_alv->display( ).
+  ENDMETHOD.
+
+
+  METHOD move_log_details.
+    " single abapGit messages leave the list (saved with the run, shown by a double-click on the
+    " summary row); the list addresses MT_ISSUES by row index, so this runs before FILL_ROWS
+    LOOP AT mt_issues INTO DATA(ls_detail) WHERE category = 'LOG_DETAIL'.
+      APPEND ls_detail TO mt_log_details.
+    ENDLOOP.
+    DELETE mt_issues WHERE category = 'LOG_DETAIL'.
+  ENDMETHOD.
+
+
+  METHOD on_double_click.
+    " summary row of abapGit messages (PULL_LOG, UNINST_LOG): the single messages in a popup
+    TYPES: BEGIN OF ty_msg,
+             message TYPE c LENGTH 255,
+           END OF ty_msg.
+    DATA lt_msg TYPE STANDARD TABLE OF ty_msg WITH EMPTY KEY.
+    DATA lo_popup TYPE REF TO cl_salv_table.
+    ASSIGN mt_issues[ row ] TO FIELD-SYMBOL(<ls_issue>).
+    IF sy-subrc <> 0 OR ( <ls_issue>-category <> 'PULL_LOG' AND <ls_issue>-category <> 'UNINST_LOG' ).
+      RETURN.
+    ENDIF.
+    LOOP AT mt_log_details INTO DATA(ls_detail) WHERE obj_name = <ls_issue>-obj_name.
+      APPEND VALUE #( message = ls_detail-info ) TO lt_msg.
+    ENDLOOP.
+    IF lt_msg IS INITIAL.
+      MESSAGE 'No single abapGit messages for this row' TYPE 'S'.
+      RETURN.
+    ENDIF.
+    TRY.
+        cl_salv_table=>factory( IMPORTING r_salv_table = lo_popup
+                                CHANGING  t_table      = lt_msg ).
+        lo_popup->set_screen_popup( start_column = 5 end_column = 170 start_line = 3 end_line = 25 ).
+        lo_popup->get_display_settings( )->set_list_header( |abapGit messages - { <ls_issue>-obj_name }| ).
+        lo_popup->get_columns( )->set_optimize( abap_true ).
+        lo_popup->display( ).
+      CATCH cx_salv_msg.
+        RETURN.
+    ENDTRY.
   ENDMETHOD.
 
 
@@ -8062,6 +8105,8 @@ CLASS lcl_kit IMPLEMENTATION.
     ENDIF.
     fix( EXPORTING i_test = abap_false CHANGING cs_issue = <issue> ).
     COMMIT WORK.
+    " messages of this step: out of the list like the others (appended, so row indexes stay valid)
+    move_log_details( ).
     save( ).
     unlock_run( ).
     fill_rows( ).
