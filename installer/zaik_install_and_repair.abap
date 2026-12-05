@@ -2744,7 +2744,9 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `code of the repository: application jobs of its job catalogs with SAP's API ` &&
                                  `CL_APJ_RT_API=>CANCEL_JOB, other jobs with a step that runs one of its programs with ` &&
                                  `BP_JOB_DELETE. Runs before the purge, which deletes the catalogs and programs (the jobs ` &&
-                                 `would fail). Jobs are local to the system and client, nothing is transported - repeat ` &&
+                                 `would fail); afterwards it resets SAP's APJ design-time buffer of the session ` &&
+                                 `(CL_APJ_DT_CONTROLLER=>RESET), otherwise the purge cannot delete the job catalogs in ` &&
+                                 `the same run. Jobs are local to the system and client, nothing is transported - repeat ` &&
                                  `the uninstall in every system. Finished jobs stay (SAP's job reorganization removes them). ` &&
                                  `Not reversible: schedule the jobs again after a new installation.`
       WHEN 'UNINST_JOB_RUN' THEN `Hint only (uninstall): jobs that run code of the repository are active. The uninstall ` &&
@@ -3442,6 +3444,17 @@ CLASS lcl_kit IMPLEMENTATION.
         ENDIF.
       ENDIF.
     ENDLOOP.
+    " CANCEL_JOB leaves the session's APJ design-time controller (a singleton) in scoping mode;
+    " the workbench deletion of the job catalogs then fails in this session ("An exception was
+    " raised", CM_APJ_DT from CL_APJ_DT_CONTROLLER=>GET_INSTANCE). Resetting the singleton only
+    " clears SAP's buffer (no data change); without the method (other release) nothing happens
+    IF line_exists( lt_jobs[ apj = abap_true ] ).
+      TRY.
+          CALL METHOD ('CL_APJ_DT_CONTROLLER')=>('RESET').
+        CATCH cx_sy_dyn_call_error.
+          " not there in this release: no singleton to reset
+      ENDTRY.
+    ENDIF.
     DATA(lt_left) = tree_jobs( CONV #( i_name ) ).
     DELETE lt_left WHERE status = 'R' OR status = 'Y'.
     r = COND #( WHEN lt_left IS INITIAL AND lv_errors IS INITIAL THEN |Deleted { lines( lt_jobs ) } scheduled job(s)|
