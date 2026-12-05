@@ -93,6 +93,12 @@ that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the
 All parameters – including the ones not on the screen (`s_repo`, `p_safe`, `s_go`, `p_nodisp`, `p_verify`,
 package and Basis settings) – work with `SUBMIT`. F1 texts: method `show_help` in the report.
 
+**One run at a time per system.** Two runs at once disturb each other (one pulls what the other purges). A run –
+test runs included, any user, dialog or job – holds the lock `E_TABLE` on `ZAIK_INSTALL_AND_REPAIR` (SM12); a
+second run stops at once with `KIT_RUNNING` and changes nothing. Start it again when the first has ended (SM37).
+The dialog releases the lock while the result list is open and takes it again for a click on a step. A caller
+that runs the kit several times in one session (e.g. uninstall, then install) is not blocked by itself.
+
 **Fiori apps: deploy up to step** (radio buttons `p_lpdev`, `p_lpbas`, `p_lpusr`, valid for all apps of the
 run): Developer (default) – catalog, launchpad apps, SU24 values; Basis – in addition role `p_role` with the
 technical catalogs (text `p_rolds`) and business catalog `p_bcat` (local in this client), the role recorded in
