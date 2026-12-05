@@ -84,9 +84,21 @@ settings come from the installation descriptor (and can be passed with `SUBMIT`,
    default check variant for every repository (rows `VERIFY_UNIT`, `VERIFY_ATC`; switch off with `p_verify`).
    If the default variant does not exist, ATC is left out with a warning.
 
-Uninstall works the same way (mode **Uninstall**, all repositories checked by default). Authorization objects
-that a role still uses stay (warning `UNINST_AUTH_KEPT`); everything else of the repositories goes, the kit
-(the reports in `$TMP`) stays.
+Uninstall works the same way (mode **Uninstall**). In this mode the screen shows for every repository whether
+it is installed (objects in its packages: *installed, N object(s)*, *only empty packages*, *not installed*);
+installed ones are checked. The Fiori step defaults to the last one (My user), so the uninstall removes
+everything the app deployer created – choose a lower step to keep role or assignment. A real uninstall in
+dialog asks for confirmation first (repositories, what is deleted, the request; *Cancel* is the default); test
+runs and jobs do not ask. Authorization objects that a role still uses stay (warning `UNINST_AUTH_KEPT`);
+everything else of the repositories goes, the kit (the reports in `$TMP`) stays.
+
+If objects of a repository are locked in another open request, CTS cannot record their deletion in your
+request. The kit then deletes nothing of that repository (warning `UNINST_LOCKED`, naming the request) and the
+repositories it uses wait: release that request in SE09 (or enter it as request) and start the uninstall again.
+
+abapGit messages of a pull or purge appear as one row (`PULL_LOG`, `UNINST_LOG`): how many objects failed,
+three examples and the cause. The single messages are saved with the run as rows `LOG_DETAIL`; the result list
+hides them with a filter on Category – remove the filter to see them.
 
 Before the objects of a repository, the uninstall deletes the data that would otherwise be left behind:
 scheduled jobs that run its code (`UNINST_JOB` – application jobs of its job catalogs, other jobs with a step
