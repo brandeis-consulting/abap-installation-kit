@@ -97,8 +97,8 @@ request. The kit then deletes nothing of that repository (warning `UNINST_LOCKED
 repositories it uses wait: release that request in SE09 (or enter it as request) and start the uninstall again.
 
 abapGit messages of a pull or purge appear as one row (`PULL_LOG`, `UNINST_LOG`): how many objects failed,
-three examples and the cause. The single messages are saved with the run as rows `LOG_DETAIL`; the result list
-hides them with a filter on Category – remove the filter to see them.
+three examples and the cause. The single messages are not in the result list: double-click the row to see them
+in a popup. They are saved with the run as rows `LOG_DETAIL` (table `ZAIK_RUN_ITEM`).
 
 Before the objects of a repository, the uninstall deletes the data that would otherwise be left behind:
 scheduled jobs that run its code (`UNINST_JOB` – application jobs of its job catalogs, other jobs with a step
