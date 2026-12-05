@@ -58,6 +58,10 @@
 *& Priorities (a lower priority is checked only when the higher ones
 *& have no open repair - repairing objects in wrong packages is useless):
 *& Prio 0 - precondition:
+*&  KIT_RUNNING   another run of the kit is active on the system (any
+*&                user, dialog or job): two runs disturb each other (one
+*&                pulls what the other purges) - the run stops at once,
+*&                start it again when the other has ended (SM37, SM12)
 *&  GIT_DEST      private repositories (P_GITDST): the SM59 destination is
 *&                missing or GitHub refuses it (token invalid, expired or
 *&                without read access to the entry repository)
@@ -844,6 +848,9 @@ CLASS lcl_kit DEFINITION FINAL.
     CLASS-METHODS screen_check.
     CLASS-METHODS show_help IMPORTING i_field TYPE csequence.
     METHODS run.
+    " one run per system: lock E_TABLE on the report name (empty = locked, else the holder)
+    METHODS lock_run RETURNING VALUE(r) TYPE string.
+    METHODS unlock_run.
 
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_primary,
@@ -1661,6 +1668,20 @@ CLASS lcl_kit IMPLEMENTATION.
     DATA(lv_dialog) = xsdbool( sy-batch = abap_false AND p_nodisp = abap_false ).
     GET TIME STAMP FIELD mv_started.
 
+    " one run at a time per system, test runs included (they read a state the other run changes)
+    DATA(lv_holder) = lock_run( ).
+    IF lv_holder IS NOT INITIAL.
+      add( i_prio = 0 i_kind = c_install i_category = 'KIT_RUNNING' i_object = 'PROG' i_name = CONV #( c_kit )
+           i_info = |Another run of { c_kit } is active ({ lv_holder }): two runs at once disturb each other - | &&
+                    |nothing checked or changed; start again when it has ended (SM37 job, SM12 lock E_TABLE)| ).
+      add_summary( ).
+      save( ).
+      IF p_nodisp = abap_false.
+        display( ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+
     " only the kit's own package (P_KITONL): no project, no descriptor
     IF p_kitonl = abap_true.
       mv_safe = abap_true.
@@ -2447,6 +2468,10 @@ CLASS lcl_kit IMPLEMENTATION.
                                  `UNINST_LP (uninstall).`
       WHEN 'PLAN_JOB'       THEN `Plan (read only): a job catalog of the installation descriptor (key jobCatalogs) - ` &&
                                  `SU24 objects and whether the SU24 values exist. Changes nothing.`
+      WHEN 'KIT_RUNNING'    THEN `Hint only: another run of the kit holds the lock E_TABLE on ZAIK_INSTALL_AND_REPAIR ` &&
+                                 `(SM12) - a job (SM37) or a dialog run. Two runs at once disturb each other, so this run ` &&
+                                 `stopped before any check. Start it again when the other run has ended; a lock left by an ` &&
+                                 `ended session disappears with it.`
       WHEN 'NO_DESCRIPTOR'  THEN `Hint only: the installation descriptor (installer/installation-descriptor.json of the entry ` &&
                                  `repository, branch main) could not be read or is invalid - nothing was checked. ` &&
                                  `Check the repository URL, the SSL setup (STRUST, as for abapGit) or pass P_DESC.`
@@ -7451,6 +7476,8 @@ CLASS lcl_kit IMPLEMENTATION.
 
 
   METHOD display.
+    " the result list may stay open for long: other runs may start meanwhile (a click locks again)
+    unlock_run( ).
     fill_rows( ).
     TRY.
         cl_salv_table=>factory( IMPORTING r_salv_table = mo_alv
@@ -7531,6 +7558,12 @@ CLASS lcl_kit IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    " another run started while the list was open: it would disturb this step
+    DATA(lv_holder) = lock_run( ).
+    IF lv_holder IS NOT INITIAL.
+      MESSAGE |Another run of { c_kit } is active ({ lv_holder }) - try again when it has ended| TYPE 'I'.
+      RETURN.
+    ENDIF.
     " the confirmation is the explicit go for this category
     IF may_execute( <issue>-category ) = abap_false.
       APPEND VALUE #( sign = 'I' option = 'EQ' low = <issue>-category ) TO mr_go.
@@ -7538,8 +7571,38 @@ CLASS lcl_kit IMPLEMENTATION.
     fix( EXPORTING i_test = abap_false CHANGING cs_issue = <issue> ).
     COMMIT WORK.
     save( ).
+    unlock_run( ).
     fill_rows( ).
     mo_alv->refresh( ).
+  ENDMETHOD.
+
+
+  METHOD lock_run.
+    " two runs at once disturb each other (one pulls objects the other purges): generic lock E_TABLE
+    " on the report name, cross-client like the repository. _SCOPE 1: the lock belongs to this
+    " program, the many COMMIT WORK of a run keep it; released before the result list, at the end
+    " of the run or with the program. Re-entrant for the same session (a caller running the kit twice)
+    CALL FUNCTION 'ENQUEUE_E_TABLE'
+      EXPORTING
+        mode_rstable   = 'E'
+        tabname        = CONV tabname( c_kit )
+        _scope         = '1'
+      EXCEPTIONS
+        foreign_lock   = 1
+        system_failure = 2
+        OTHERS         = 3.
+    r = SWITCH #( sy-subrc WHEN 0 THEN ``
+                           WHEN 1 THEN |user { sy-msgv1 }|
+                           ELSE |lock server not reached, rc { sy-subrc }| ).
+  ENDMETHOD.
+
+
+  METHOD unlock_run.
+    CALL FUNCTION 'DEQUEUE_E_TABLE'
+      EXPORTING
+        mode_rstable = 'E'
+        tabname      = CONV tabname( c_kit )
+        _scope       = '1'.
   ENDMETHOD.
 
 ENDCLASS.
@@ -7596,4 +7659,6 @@ AT SELECTION-SCREEN ON HELP-REQUEST FOR p_r8.
   lcl_kit=>show_help( 'P_REPOS' ).
 
 START-OF-SELECTION.
-  NEW lcl_kit( )->run( ).
+  DATA(go_kit) = NEW lcl_kit( ).
+  go_kit->run( ).
+  go_kit->unlock_run( ).
